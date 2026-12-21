@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.9.2)"
+        description: "Release tag (e.g. v1.9.3)"
         required: true
-        default: "v1.9.2"
+        default: "v1.9.3"
         type: string
       draft:
         description: "Publish as draft release"
@@ -59,7 +59,7 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           fi
           if [[ ! "$TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
-            echo "Invalid release tag: $TAG (expected something like v1.9.2)" >&2
+            echo "Invalid release tag: $TAG (expected something like v1.9.3)" >&2
             exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"

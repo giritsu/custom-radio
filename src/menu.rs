@@ -1224,7 +1224,7 @@ fn paint(overlay: &Overlay, view: &View, cursor: Option<(f32, f32)>) {
     );
     text(
         overlay,
-        "v1.9.2",
+        concat!("v", env!("CARGO_PKG_VERSION")),
         ver_x + 31.0 * unit,
         y + 33.0 * unit,
         small_74,
