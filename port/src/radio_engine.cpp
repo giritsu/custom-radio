@@ -1446,7 +1446,7 @@ void RadioEngine::worker()
             // Through the game: paced by how much of your music the game still has to read, not by the
             // PC's sound device. A device that stalls for a moment (a headset, a driver, Bluetooth) no
             // longer stops Custom's music in the game, and a game that reads ahead finds music ready.
-            constexpr long long kFeedTarget = 48000LL * 7 / 10;   // keep about 0.7 s ready
+            constexpr long long kFeedTarget = 48000LL;   // keep about 1.0 s ready inside the 8 s ring
             const long long depth = game_feed_depth();
             if (depth >= 0) {
                 pace_clock = 0;

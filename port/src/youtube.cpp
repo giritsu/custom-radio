@@ -1042,7 +1042,9 @@ bool PcmProcess::ready()
     auto* state = static_cast<PcmState*>(state_);
     if (!state || has_sound_) return true;
     int available = 0;
-    if (ioctl(state->fd, FIONREAD, &available) != 0 || available > 0 || reap(state->ffmpeg)) {
+    constexpr int kReadyBytes = 32768; // ~170 ms of 48 kHz stereo s16 PCM (half a default Linux pipe)
+    if (ioctl(state->fd, FIONREAD, &available) != 0 || available >= kReadyBytes ||
+        (available > 0 && platform::ticks() - started_ms_ > 8000) || reap(state->ffmpeg)) {
         has_sound_ = true;
         return true;
     }

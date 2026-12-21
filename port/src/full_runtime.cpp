@@ -104,11 +104,18 @@ std::string lower_name(std::string value)
 }
 std::uint32_t png_crc(std::uint32_t crc, const std::uint8_t* data, std::size_t size)
 {
-    for (std::size_t i = 0; i < size; ++i) {
-        crc ^= data[i];
-        for (int bit = 0; bit < 8; ++bit)
-            crc = crc & 1u ? 0xedb88320u ^ (crc >> 1) : crc >> 1;
-    }
+    static const auto table = [] {
+        std::array<std::uint32_t, 256> t{};
+        for (std::uint32_t i = 0; i < 256; ++i) {
+            std::uint32_t c = i;
+            for (int bit = 0; bit < 8; ++bit)
+                c = c & 1u ? 0xedb88320u ^ (c >> 1) : c >> 1;
+            t[i] = c;
+        }
+        return t;
+    }();
+    for (std::size_t i = 0; i < size; ++i)
+        crc = table[(crc ^ data[i]) & 0xffu] ^ (crc >> 8);
     return crc;
 }
 void append_be32(std::vector<std::uint8_t>& out, std::uint32_t value)
@@ -248,6 +255,8 @@ struct Runtime {
     std::shared_ptr<const CoverImage> cover;
     std::vector<std::uint8_t> cover_png;
     std::uint64_t cover_png_revision = 0;
+    std::uint64_t cover_hash = 0;
+    std::uint64_t artwork_rev_seq = 0;
     fm::native::MenuOptions menu_options;
     std::unique_ptr<fm::native::MenuHost> menu;
     fm::input::ControlRouter controls;
@@ -1096,7 +1105,7 @@ void Runtime::publish(const sr_state& state)
     const bool world_mix_on = game_feed_active && g_cfg.wheel_mode &&
         !world_genre.empty() && world_genre != "none" && world_genre != "off" && world_genre != "0" &&
         (world_genre != "any" || g_cfg.world_share > 0 || g_cfg.car_share > 0 || g_cfg.place_share > 0);
-    const bool heard = world_mix_on && game_audio_custom_heard(1500);
+    const bool heard = world_mix_on && game_audio_custom_heard(3500);
     const bool custom_here = custom_selected || heard;
     if (heard && !custom_selected && !heard_logged) {
         heard_logged = true;
@@ -1236,10 +1245,25 @@ void Runtime::publish(const sr_state& state)
     playback.car_share = g_cfg.car_share < 0 ? -1 : std::clamp(g_cfg.car_share, 0, 100);
     playback.place_share = g_cfg.place_share < 0 ? -1 : std::clamp(g_cfg.place_share, 0, 100);
     if (g_cfg.cover_art) {
-        cover = artwork.tick(cached_np_key, cached_np.file, cached_np.art, cached_np.title);
-        info.artwork_revision = cover ? title_seq : 0;
+        bool cover_ready = false;
+        auto next_cover = artwork.tick(cached_np_key, cached_np.file, cached_np.art, cached_np.title, &cover_ready);
+        if (cover_ready) {
+            if (!next_cover || (next_cover->encoded.empty() && next_cover->rgba.empty())) {
+                cover.reset();
+                cover_hash = 0;
+                info.artwork_revision = 0;
+            } else {
+                const std::uint64_t next_hash = next_cover->content_hash;
+                cover = std::move(next_cover);
+                if (next_hash == 0 || next_hash != cover_hash || info.artwork_revision == 0) {
+                    cover_hash = next_hash;
+                    info.artwork_revision = ++artwork_rev_seq;
+                }
+            }
+        }
     } else {
         cover.reset();
+        cover_hash = 0;
         info.artwork_revision = 0;
     }
 }
@@ -1583,15 +1607,19 @@ extern "C" size_t full_runtime_artwork(void* pointer, uint64_t revision, unsigne
     auto* runtime = static_cast<Runtime*>(pointer);
     std::lock_guard lock(runtime->info_mutex);
     if (!runtime->cover || revision != runtime->info.artwork_revision) return 0;
-    if (runtime->cover_png_revision != revision) {
-        runtime->cover_png = encode_cover_png(*runtime->cover);
-        runtime->cover_png_revision = revision;
+    const std::vector<std::uint8_t>* payload = &runtime->cover->encoded;
+    if (payload->empty()) {
+        if (runtime->cover_png_revision != revision) {
+            runtime->cover_png = encode_cover_png(*runtime->cover);
+            runtime->cover_png_revision = revision;
+        }
+        payload = &runtime->cover_png;
     }
-    if (runtime->cover_png.empty() || runtime->cover_png.size() > 4 * 1024 * 1024) return 0;
-    if (!bytes && capacity == 0) return runtime->cover_png.size();
+    if (payload->empty() || payload->size() > 4 * 1024 * 1024) return 0;
+    if (!bytes && capacity == 0) return payload->size();
     if (!bytes) return 0;
-    const size_t amount = std::min(capacity, runtime->cover_png.size());
-    if (amount) std::memcpy(bytes, runtime->cover_png.data(), amount);
+    const size_t amount = std::min(capacity, payload->size());
+    if (amount) std::memcpy(bytes, payload->data(), amount);
     return amount;
 }
 extern "C" const char* full_runtime_station_name(void* pointer)

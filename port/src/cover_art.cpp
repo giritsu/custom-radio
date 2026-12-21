@@ -27,6 +27,39 @@ namespace {
 constexpr int kMaxSide = 192;
 constexpr size_t kMaxArt = 16u << 20;
 
+uint64_t hash_bytes(const uint8_t* data, size_t size)
+{
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < size; ++i) {
+        h ^= data[i];
+        h *= 1099511628211ull;
+    }
+    return h == 0 ? 1ull : h;
+}
+
+std::vector<uint8_t> encode_pixbuf(GdkPixbuf* pixbuf, bool has_alpha)
+{
+    std::vector<uint8_t> out;
+    if (!pixbuf) return out;
+    gchar* buf = nullptr;
+    gsize len = 0;
+    GError* err = nullptr;
+    gboolean ok = FALSE;
+    if (!has_alpha) {
+        ok = gdk_pixbuf_save_to_buffer(pixbuf, &buf, &len, "jpeg", &err, "quality", "88", nullptr);
+        if (!ok && err) { g_error_free(err); err = nullptr; }
+    }
+    if (!ok) {
+        ok = gdk_pixbuf_save_to_buffer(pixbuf, &buf, &len, "png", &err, "compression", "1", nullptr);
+        if (err) { g_error_free(err); err = nullptr; }
+    }
+    if (ok && buf && len > 0 && len <= 4 * 1024 * 1024) {
+        out.assign(reinterpret_cast<const uint8_t*>(buf), reinterpret_cast<const uint8_t*>(buf) + len);
+    }
+    if (buf) g_free(buf);
+    return out;
+}
+
 bool decode_memory(const uint8_t* data, size_t size, std::shared_ptr<const CoverImage>& out)
 {
     out.reset();
@@ -52,7 +85,9 @@ bool decode_memory(const uint8_t* data, size_t size, std::shared_ptr<const Cover
         : gdk_pixbuf_scale_simple(source, out_width, out_height, GDK_INTERP_BILINEAR);
     g_object_unref(source);
     if (!scaled) return false;
-    if (!gdk_pixbuf_get_has_alpha(scaled)) {
+    const bool had_alpha = gdk_pixbuf_get_has_alpha(scaled) != FALSE;
+    std::vector<uint8_t> encoded = encode_pixbuf(scaled, had_alpha);
+    if (!had_alpha) {
         GdkPixbuf* rgba = gdk_pixbuf_add_alpha(scaled, false, 0, 0, 0);
         g_object_unref(scaled);
         scaled = rgba;
@@ -71,6 +106,12 @@ bool decode_memory(const uint8_t* data, size_t size, std::shared_ptr<const Cover
         std::copy_n(pixels + static_cast<size_t>(y) * stride, static_cast<size_t>(out_width) * 4,
                     image->rgba.data() + static_cast<size_t>(y) * out_width * 4);
     g_object_unref(scaled);
+    if (!encoded.empty()) {
+        image->content_hash = hash_bytes(encoded.data(), encoded.size());
+        image->encoded = std::move(encoded);
+    } else {
+        image->content_hash = hash_bytes(image->rgba.data(), image->rgba.size());
+    }
     out = std::move(image);
     return true;
 }
@@ -202,13 +243,15 @@ void CoverArt::worker()
         }
         std::shared_ptr<const CoverImage> image;
         bool ok = false;
-        if (auto it = mem_.find(request.key); it != mem_.end()) {
+        const std::string cache_key = (!request.art && !request.file.empty())
+            ? platform::narrow(request.file) : request.key;
+        if (auto it = mem_.find(cache_key); it != mem_.end()) {
             image = it->second;
             ok = image != nullptr;
         } else {
             ok = load(request, image);
             if (log_) {
-                if (ok && image) log_("cover: %dx%d for %s", image->w, image->h,
+                if (ok && image) log_("cover: %dx%d (%zu bytes) for %s", image->w, image->h, image->encoded.size(),
                                       request.what.empty() ? request.key.c_str() : request.what.c_str());
                 else log_("cover: no picture for %s", request.what.empty() ? request.key.c_str() : request.what.c_str());
             }
@@ -221,8 +264,8 @@ void CoverArt::worker()
                 done_key_ = request.key;
             }
             if (ok && image) {
-                mem_[request.key] = image;
-                if (mem_.size() > 8) mem_.clear();
+                if (mem_.size() >= 16) mem_.clear();
+                mem_[cache_key] = image;
             }
         }
     }
@@ -230,10 +273,14 @@ void CoverArt::worker()
 
 std::shared_ptr<const CoverImage> CoverArt::tick(const std::string& key, const std::wstring& file,
                                                  const std::shared_ptr<const std::vector<uint8_t>>& art,
-                                                 const std::string& what)
+                                                 const std::string& what, bool* ready)
 {
-    if (key.empty()) return {};
+    if (key.empty()) {
+        if (ready) *ready = true;
+        return {};
+    }
     std::shared_ptr<const CoverImage> image;
+    bool is_ready = false;
     {
         std::lock_guard lock(mu_);
         if (key != want_key_) {
@@ -244,8 +291,12 @@ std::shared_ptr<const CoverImage> CoverArt::tick(const std::string& key, const s
             pending_ = true;
             cv_.notify_one();
         }
-        if (done_key_ == key) image = image_;
+        if (done_key_ == key) {
+            image = image_;
+            is_ready = true;
+        }
     }
+    if (ready) *ready = is_ready;
     return image;
 }
 

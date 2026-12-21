@@ -21,7 +21,9 @@ using LogFn = void (*)(const char* fmt, ...);
 
 struct CoverImage {
     int w = 0, h = 0;
-    std::vector<uint8_t> rgba;   // w * h * 4, straight alpha, rows top to bottom
+    std::vector<uint8_t> rgba;      // w * h * 4, straight alpha, rows top to bottom
+    std::vector<uint8_t> encoded;   // pre-encoded JPEG/PNG prepared on the CoverArt worker thread
+    uint64_t content_hash = 0;      // non-zero content hash for deduplicating identical album covers
 };
 
 class CoverArt {
@@ -35,7 +37,7 @@ public:
     // for a song that has none.
     std::shared_ptr<const CoverImage> tick(const std::string& key, const std::wstring& file,
                                             const std::shared_ptr<const std::vector<uint8_t>>& art,
-                                            const std::string& what = {});
+                                            const std::string& what = {}, bool* ready = nullptr);
 
 private:
     struct Request {
