@@ -2,6 +2,12 @@
 #include "shell_tags.hpp"
 #include "platform/base.hpp"
 
+#if !defined(CUSTOM_RADIO_HAVE_FFMPEG)
+#define CUSTOM_RADIO_HAVE_FFMPEG 1
+#endif
+
+#if CUSTOM_RADIO_HAVE_FFMPEG
+
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/dict.h>
@@ -36,3 +42,16 @@ bool shell_tags(const std::wstring& path, std::string& title, std::string& artis
 }
 
 } // namespace fm
+
+#else // !CUSTOM_RADIO_HAVE_FFMPEG
+
+namespace fm {
+
+bool shell_tags(const std::wstring&, std::string&, std::string&, double&)
+{
+    return false;
+}
+
+} // namespace fm
+
+#endif // CUSTOM_RADIO_HAVE_FFMPEG

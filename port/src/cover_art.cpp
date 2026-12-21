@@ -1,7 +1,17 @@
 // Native artwork loading: encoded MPRIS images, sidecar files and embedded audio-tag pictures.
 #include "cover_art.hpp"
 
+#if !defined(CUSTOM_RADIO_HAVE_GDK_PIXBUF)
+#define CUSTOM_RADIO_HAVE_GDK_PIXBUF 1
+#endif
+#if !defined(CUSTOM_RADIO_HAVE_TAGLIB)
+#define CUSTOM_RADIO_HAVE_TAGLIB 1
+#endif
+
+#if CUSTOM_RADIO_HAVE_GDK_PIXBUF
 #include <gdk-pixbuf/gdk-pixbuf.h>
+#endif
+#if CUSTOM_RADIO_HAVE_TAGLIB
 #include <taglib/attachedpictureframe.h>
 #include <taglib/flacfile.h>
 #include <taglib/flacpicture.h>
@@ -14,8 +24,10 @@
 #include <taglib/opusfile.h>
 #include <taglib/vorbisfile.h>
 #include <taglib/xiphcomment.h>
+#endif
 
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 
@@ -37,6 +49,7 @@ uint64_t hash_bytes(const uint8_t* data, size_t size)
     return h == 0 ? 1ull : h;
 }
 
+#if CUSTOM_RADIO_HAVE_GDK_PIXBUF
 std::vector<uint8_t> encode_pixbuf(GdkPixbuf* pixbuf, bool has_alpha)
 {
     std::vector<uint8_t> out;
@@ -115,6 +128,29 @@ bool decode_memory(const uint8_t* data, size_t size, std::shared_ptr<const Cover
     out = std::move(image);
     return true;
 }
+#else
+bool looks_like_image(const uint8_t* data, size_t size)
+{
+    if (size >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) return true; // JPEG
+    if (size >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G' &&
+        data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A) return true; // PNG
+    if (size >= 12 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WEBP", 4) == 0) return true; // WebP
+    return false;
+}
+
+bool decode_memory(const uint8_t* data, size_t size, std::shared_ptr<const CoverImage>& out)
+{
+    out.reset();
+    if (!data || !size || size > 4 * 1024 * 1024 || !looks_like_image(data, size)) return false;
+    auto image = std::make_shared<CoverImage>();
+    image->w = kMaxSide;
+    image->h = kMaxSide;
+    image->encoded.assign(data, data + size);
+    image->content_hash = hash_bytes(data, size);
+    out = std::move(image);
+    return true;
+}
+#endif
 
 bool read_file(const std::filesystem::path& file, std::vector<uint8_t>& bytes)
 {
@@ -130,6 +166,7 @@ bool read_file(const std::filesystem::path& file, std::vector<uint8_t>& bytes)
     return !bytes.empty();
 }
 
+#if CUSTOM_RADIO_HAVE_TAGLIB
 bool embedded_picture(const std::filesystem::path& file, std::vector<uint8_t>& bytes)
 {
     bytes.clear();
@@ -172,6 +209,127 @@ bool embedded_picture(const std::filesystem::path& file, std::vector<uint8_t>& b
     bytes.assign(picture.begin(), picture.end());
     return true;
 }
+#else
+uint32_t read_be32(const uint8_t* p)
+{
+    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+}
+uint32_t read_syncsafe(const uint8_t* p)
+{
+    return (uint32_t(p[0] & 0x7F) << 21) | (uint32_t(p[1] & 0x7F) << 14) |
+           (uint32_t(p[2] & 0x7F) << 7) | uint32_t(p[3] & 0x7F);
+}
+
+bool extract_id3v2_apic(std::ifstream& in, std::vector<uint8_t>& bytes)
+{
+    uint8_t hdr[10]{};
+    in.seekg(0);
+    if (!in.read(reinterpret_cast<char*>(hdr), 10) || std::memcmp(hdr, "ID3", 3) != 0) return false;
+    const uint8_t ver = hdr[3];
+    if (ver != 3 && ver != 4) return false;
+    const uint32_t tag_size = read_syncsafe(hdr + 6);
+    if (tag_size < 10 || tag_size > kMaxArt) return false;
+    size_t pos = 0;
+    if (hdr[5] & 0x40) {
+        uint8_t ext[4]{};
+        if (!in.read(reinterpret_cast<char*>(ext), 4)) return false;
+        const uint32_t ext_size = ver == 4 ? read_syncsafe(ext) : (read_be32(ext) + 4);
+        if (ext_size < 4 || ext_size > tag_size) return false;
+        in.seekg(static_cast<std::streamoff>(10 + ext_size));
+        pos = ext_size;
+    }
+    while (pos + 10 <= tag_size) {
+        uint8_t fhdr[10]{};
+        if (!in.read(reinterpret_cast<char*>(fhdr), 10)) break;
+        pos += 10;
+        if (fhdr[0] == 0) break;
+        const uint32_t fsize = ver == 4 ? read_syncsafe(fhdr + 4) : read_be32(fhdr + 4);
+        if (fsize == 0 || fsize > tag_size - pos) break;
+        if (std::memcmp(fhdr, "APIC", 4) == 0 && fsize <= kMaxArt) {
+            std::vector<uint8_t> frame(fsize);
+            if (!in.read(reinterpret_cast<char*>(frame.data()), fsize)) return false;
+            size_t i = 0;
+            if (ver == 4 && (fhdr[9] & 0x01)) {
+                if (frame.size() <= 4) return false;
+                i = 4; // skip ID3v2.4 Data Length Indicator
+            }
+            if (i >= frame.size()) return false;
+            const uint8_t enc = frame[i++];
+            while (i < frame.size() && frame[i] != 0) ++i; // MIME
+            if (i + 2 >= frame.size()) return false;
+            i += 2; // null + picture type
+            if (enc == 1 || enc == 2) {
+                while (i + 1 < frame.size() && !(frame[i] == 0 && frame[i + 1] == 0)) i += 2;
+                i += 2;
+            } else {
+                while (i < frame.size() && frame[i] != 0) ++i;
+                ++i;
+            }
+            if (i < frame.size() && frame.size() - i <= kMaxArt) {
+                bytes.assign(frame.begin() + static_cast<std::ptrdiff_t>(i), frame.end());
+                return !bytes.empty();
+            }
+            return false;
+        }
+        in.seekg(static_cast<std::streamoff>(fsize), std::ios::cur);
+        pos += fsize;
+    }
+    return false;
+}
+
+bool extract_flac_picture(std::ifstream& in, std::vector<uint8_t>& bytes)
+{
+    char magic[4]{};
+    in.seekg(0);
+    if (!in.read(magic, 4) || std::memcmp(magic, "fLaC", 4) != 0) return false;
+    bool last = false;
+    while (!last) {
+        uint8_t bhdr[4]{};
+        if (!in.read(reinterpret_cast<char*>(bhdr), 4)) return false;
+        last = (bhdr[0] & 0x80) != 0;
+        const uint8_t type = bhdr[0] & 0x7F;
+        const uint32_t blen = (uint32_t(bhdr[1]) << 16) | (uint32_t(bhdr[2]) << 8) | uint32_t(bhdr[3]);
+        if (type == 6 && blen > 32 && blen <= kMaxArt) {
+            std::vector<uint8_t> blk(blen);
+            if (!in.read(reinterpret_cast<char*>(blk.data()), blen)) return false;
+            size_t off = 4; // picture type
+            if (off + 4 > blk.size()) return false;
+            const uint32_t mime_len = read_be32(blk.data() + off); off += 4;
+            if (mime_len > blk.size() - off) return false;
+            off += mime_len;
+            if (off + 4 > blk.size()) return false;
+            const uint32_t desc_len = read_be32(blk.data() + off); off += 4;
+            if (desc_len > blk.size() - off) return false;
+            off += desc_len;
+            if (off + 20 > blk.size()) return false;
+            off += 16; // width, height, depth, colors
+            const uint32_t data_len = read_be32(blk.data() + off); off += 4;
+            if (data_len == 0 || data_len > blk.size() - off) return false;
+            bytes.assign(blk.begin() + static_cast<std::ptrdiff_t>(off),
+                         blk.begin() + static_cast<std::ptrdiff_t>(off + data_len));
+            return true;
+        }
+        in.seekg(static_cast<std::streamoff>(blen), std::ios::cur);
+    }
+    return false;
+}
+
+bool embedded_picture(const std::filesystem::path& file, std::vector<uint8_t>& bytes)
+{
+    bytes.clear();
+    std::string extension = platform::narrow(platform::path_text(file.extension()));
+    std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (extension == ".mp3" || extension == ".mp2" || extension == ".aac") {
+        std::ifstream in(file, std::ios::binary);
+        return in && extract_id3v2_apic(in, bytes);
+    }
+    if (extension == ".flac") {
+        std::ifstream in(file, std::ios::binary);
+        return in && extract_flac_picture(in, bytes);
+    }
+    return false;
+}
+#endif
 
 bool folder_picture(const std::filesystem::path& file, std::filesystem::path& picture)
 {

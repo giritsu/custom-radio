@@ -7,6 +7,12 @@
 #include <limits>
 #include <vector>
 
+#if !defined(CUSTOM_RADIO_HAVE_FFMPEG)
+#define CUSTOM_RADIO_HAVE_FFMPEG 1
+#endif
+
+#if CUSTOM_RADIO_HAVE_FFMPEG
+
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -274,3 +280,89 @@ bool MfAudioFile::seek(uint64_t frame)
 }
 
 } // namespace fm
+
+#else // !CUSTOM_RADIO_HAVE_FFMPEG
+
+#include "youtube.hpp"
+#include <filesystem>
+
+namespace fm {
+
+struct MfAudioFile::Impl {
+    PcmProcess proc;
+    std::string native_path;
+    unsigned channels = 2;
+    unsigned rate = 48000;
+    std::vector<int16_t> preload;
+    size_t preload_pos = 0;
+};
+
+MfAudioFile::MfAudioFile() = default;
+MfAudioFile::~MfAudioFile() = default;
+
+unsigned MfAudioFile::channels() const { return impl_ ? impl_->channels : 0; }
+unsigned MfAudioFile::rate() const { return impl_ ? impl_->rate : 0; }
+uint64_t MfAudioFile::length() const { return 0; }
+
+bool MfAudioFile::open(const std::wstring& path)
+{
+    impl_.reset();
+    path_ = path;
+    const std::filesystem::path fs_path = platform::path(path);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(fs_path, ec)) return false;
+
+    auto p = std::make_unique<Impl>();
+    p->native_path = fs_path.string();
+    if (!p->proc.start(p->native_path, 0.0, false)) return false;
+
+    // Verify ffmpeg actually decodes PCM from this file before accepting it.
+    std::vector<int16_t> probe(2048 * 2);
+    const size_t got = p->proc.read(probe.data(), 2048);
+    if (got == 0) return false;
+    probe.resize(got * 2);
+    p->preload = std::move(probe);
+    impl_ = std::move(p);
+    return true;
+}
+
+bool MfAudioFile::restart(uint64_t frame)
+{
+    if (!impl_) return false;
+    impl_->preload.clear();
+    impl_->preload_pos = 0;
+    const double seconds = static_cast<double>(frame) / static_cast<double>(impl_->rate);
+    return impl_->proc.start(impl_->native_path, seconds, false);
+}
+
+bool MfAudioFile::fill() { return false; }
+
+size_t MfAudioFile::read(int16_t* out, size_t frames)
+{
+    if (!impl_ || !out || frames == 0) return 0;
+    size_t done = 0;
+    if (impl_->preload_pos < impl_->preload.size() / 2) {
+        const size_t avail = impl_->preload.size() / 2 - impl_->preload_pos;
+        const size_t take = std::min(avail, frames);
+        std::memcpy(out, impl_->preload.data() + impl_->preload_pos * 2, take * 2 * sizeof(int16_t));
+        impl_->preload_pos += take;
+        done += take;
+        if (impl_->preload_pos >= impl_->preload.size() / 2) {
+            impl_->preload.clear();
+            impl_->preload_pos = 0;
+        }
+    }
+    if (done < frames) {
+        done += impl_->proc.read(out + done * 2, frames - done);
+    }
+    return done;
+}
+
+bool MfAudioFile::seek(uint64_t frame)
+{
+    return restart(frame);
+}
+
+} // namespace fm
+
+#endif // CUSTOM_RADIO_HAVE_FFMPEG

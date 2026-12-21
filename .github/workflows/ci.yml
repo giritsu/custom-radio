@@ -78,6 +78,17 @@ jobs:
       - name: Run unit tests
         run: cargo test --lib
 
+      - name: Verify minimal-deps fallback build (Ubuntu 24.04)
+        if: matrix.id == 'ubuntu24'
+        env:
+          CUSTOM_RADIO_NO_FFMPEG: "1"
+          CUSTOM_RADIO_NO_GDK_PIXBUF: "1"
+          CUSTOM_RADIO_NO_TAGLIB: "1"
+        run: |
+          cargo build --profile quick
+          cargo test --lib
+          ! readelf -d target/quick/libcustom_radio.so | grep -E 'libav|libswresample|libgdk_pixbuf|libtag'
+
       - name: Build release shared library
         run: cargo build --release
 
