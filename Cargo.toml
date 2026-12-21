@@ -1,0 +1,33 @@
+[package]
+name = "custom-radio"
+description = "GTA6 Custom Radio native Linux port for PengVIn"
+version = "1.9.2"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "custom_radio"
+crate-type = ["cdylib"]
+
+[dependencies]
+pengvin-mod = { path = "vendor/pengvin-mod-v1" }
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+opt-level = 3
+panic = "abort"
+
+[profile.quick]
+inherits = "release"
+lto = "off"
+incremental = true
+
+[workspace]

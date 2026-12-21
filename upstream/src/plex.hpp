@@ -1,0 +1,34 @@
+// plex.hpp  --  music from a Plex Media Server on the Custom station (no game code here).
+//
+// The server's music playlists (or its whole music library) become music sources on Custom. Their songs
+// are downloaded from the server as they come up (the playing one and the next) into cache\plex and play
+// like local files: same decoders, same loudness evening-out, same sound through the game. Songs in a
+// format the mod can't decode are converted to MP3 by the server.
+#pragma once
+
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "server_music.hpp"
+
+namespace fm {
+
+struct PlexConfig {
+    std::wstring dir;       // plugins\gta6-custom-radio (songs are kept in cache\plex)
+    std::string server;     // e.g. http://192.168.1.20:32400
+    std::string token;      // X-Plex-Token (never written to the log)
+    int cache_mb = 2048;    // song cache size limit
+};
+
+// wanted: the sources asked for in plex.txt: a playlist's name, "library" (all the music), "*" (every music
+// playlist). on_list(index, name, tracks, playlist key) runs on Plex's thread: index = the entry of `wanted` it answers,
+// or -1 for a playlist found through "*" (a new source to add). An empty list = it couldn't be read.
+void plex_start(LogFn log, const PlexConfig& cfg, std::vector<std::string> wanted,
+                std::function<void(int, std::string, std::vector<YtTrack>, std::string)> on_list);
+void plex_stop();
+
+// Plex songs share YouTube's track list type; their ids start with "plex-".
+SongCache& plex_songs();
+
+} // namespace fm

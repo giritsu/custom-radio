@@ -1,0 +1,1 @@
+RADIO_DEFAULT_LOGO RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/src/custom-default.png"

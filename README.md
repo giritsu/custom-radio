@@ -1,0 +1,118 @@
+# Custom Radio
+
+Add your own station to GTA VI's radio wheel. Custom Radio plays local music, YouTube and YouTube Music playlists, SoundCloud links, Plex, Subsonic servers (Navidrome, Gonic) and streaming apps (Spotify, Apple Music, TIDAL) through the game's radio, with the game's own car/world spatial audio when `game_sound` is on.
+
+This is a native Linux PengVIn port of [GTA6 Custom Radio](https://github.com/kunaiss/GTA-6-Custom-Radio-Station) by **kunaiss**, itself a PC/VISE port of **GTA6-FM** by **mastersword64**. The original upstream source is kept under [`upstream/`](upstream/).
+
+## Port status and known limitations
+
+> **This is a community Linux port, not the official Windows/VISE build.** The PengVIn native mod runs through a different ABI, audio path and system media integration than the upstream Windows/VISE version, so some features may be buggy or behave differently from the original. Please report issues with the relevant log lines instead of assuming Windows instructions apply unchanged.
+
+- **It is not a 1:1 Windows build.** The upstream code was ported to PengVIn's native Linux mod ABI 1.4; platform pieces (game radio hooks, audio routing, overlay/menu drawing, media integration and networking) were rewritten or adapted for Linux.
+- **Desktop media apps differ.** Spotify/Apple Music/TIDAL integration reads the player through the Linux media stack (MPRIS/PipeWire) instead of Windows media controls. Results depend on the desktop player, its MPRIS support and the running desktop session.
+- **Network sources need PengVIn's host helper.** The game runs in a network-isolated namespace, so YouTube/YouTube Music/SoundCloud/Plex/Subsonic go through PengVIn's host program helper (`network = true`). If the helper is unavailable, those sources will not work even when `curl`, `ffmpeg` and internet access work in a terminal.
+- **The game build is targeted.** Native hooks and `game_sound` mode are validated for GTA VI 1.0.2.1 on PengVIn; another title build or a different PengVIn version may break audio, radio text or HUD behavior.
+- **Some features are best-effort.** Game-sound spatial audio, radio wheel/HUD detection, lyric fetching, cover art, streaming-app launch/control and YouTube preload/cache are areas where Linux differences can show up. Local files are the most predictable source when troubleshooting.
+- **Upstream docs describe Windows behavior.** Files under [`upstream/`](upstream/) and upstream README/SETTINGS notes are useful references, but this README documents the PengVIn port.
+- **Reporting a bug:** include the source type (local / YouTube / Spotify / Plex / Subsonic / `game_sound`), what happened, and the relevant lines from `~/.local/share/PengVIn/mods/.pengvin/logs/custom-radio.log` (for example `youtube:`, `game-sound:`, `subsonic:` or `plex:`). Remove tokens, passwords and personal paths before posting publicly.
+
+## Install
+
+- With the PengVIn community launcher, install **Custom Radio** from the Mods catalog and enable it in the Launcher **Mods** tab.
+- For a manual install, copy `mod.toml`, `libcustom_radio.so` and `LICENSE` into `~/.local/share/PengVIn/mods/custom-radio/`, then enable **Custom Radio** in the Launcher **Mods** tab and start the game.
+- The repository `mod.toml` ships with `abi = "1.4"`, `enabled = false` for packaging; the launcher or the user enables it locally. Keep `network = true` — YouTube / YouTube Music / SoundCloud / Plex / Subsonic need PengVIn's host program helper because the game runs inside a network-isolated namespace.
+- All player data lives in the persistent mod data folder `mods/.pengvin/data/custom-radio/`: `music/`, `youtube.txt`, `radio.ini`, `config.ini`, `state.ini`, `plex.txt`, `subsonic.ini`, `tools/`, `cache/`, `artwork-cache/`. The launcher may replace or delete `mods/custom-radio/` on update/removal, so songs and links are deliberately kept out of the mod folder. On first run after upgrading from an older build, `music/` and `youtube.txt` beside `libcustom_radio.so` are moved into the data folder automatically.
+
+## How to use
+
+- Enable **Custom Radio** in the PengVIn Launcher **Mods** tab, then start the game.
+- Get in a car, open the radio wheel and select **Custom**. While the wheel is open, switch sources, change songs, toggle shuffle/repeat and control volume with the controls shown in the wheel's controls box (keyboard source switching is Page Down / Page Up in the default layout; change it under **F2 → Controls**).
+- Press **F2** (rebindable under PengVIn Hotkeys) or open **Pause → Settings → PengVIn → Mods → Custom Radio** for the full settings menu: sources, playback (including crossfade and equalizer), queue / track picker with live search, HUD, controls, appearance and advanced settings — navigable with keyboard, gamepad or mouse.
+- Some settings are marked INI / restart (for example `game_sound`, station activation mode, controls presets and appearance settings); restart the game after changing those.
+
+### Local music
+
+- Put songs in `~/.local/share/PengVIn/mods/.pengvin/data/custom-radio/music/`. On a fresh install the folder is created automatically in the persistent data directory; an existing `music/` folder or symlink beside `libcustom_radio.so` from an earlier build is moved there on first run.
+- To use a separate library, replace the `music` folder with a symlink, for example:
+
+  ```sh
+  ln -sfn /path/to/your/music ~/.local/share/PengVIn/mods/.pengvin/data/custom-radio/music
+  ```
+
+  You can point the symlink at any existing library, for example `~/Music`. If `music` is already a directory, move its contents or replace it with the symlink.
+- Supported extensions: `.mp3`, `.flac`, `.wav`, `.ogg`, `.mp4`, `.m4a`, `.aac`, `.wma`. Subfolders are scanned recursively (up to 8 levels, up to 100,000 files) and changes are picked up while playing (about two seconds after copying/removing files).
+- The F2 menu has **Music sources → Local Files** actions to open the folder, rescan, browse songs and remove songs (removed songs are moved to `music/removed-music/`).
+- Cover art is read from the track's embedded tags, or from `cover.jpg/jpeg/png`, `folder.jpg/jpeg/png`, `front.jpg/png`, `albumart.jpg` or `albumartsmall.jpg` in the track's folder.
+
+### YouTube / YouTube Music / SoundCloud links
+
+- Edit `~/.local/share/PengVIn/mods/.pengvin/data/custom-radio/youtube.txt`. Put one link per line; blank lines and lines starting with `#` or `;` are ignored. An optional `Name=` before the link names the source:
+
+  ```text
+  # YouTube Music playlist
+  lawas=https://music.youtube.com/playlist?list=PL35IhPjkywSq7e2U5BrWNVf3IIjFh6i5Q
+  Chill Mix=https://www.youtube.com/playlist?list=...
+  https://www.youtube.com/watch?v=...
+  SoundCloud Set=https://soundcloud.com/artist/sets/...
+  ```
+
+- Supported links: YouTube playlists, albums and single videos; YouTube Music playlists and albums; SoundCloud tracks, sets, artist tracks and artist likes pages. Each link becomes its own source on the Custom station. Switch to it with the source control shown on the radio wheel (Page Down / Page Up default, or `,` / `.` in some presets).
+- You can also add a copied link from the settings menu: **F2 → Music sources → YouTube Links → Add copied YouTube / SoundCloud link**. Edits to `youtube.txt` are detected while the game runs (usually within one to two seconds); removing a link removes its source.
+- Requirements for these sources: `ffmpeg` and `curl` on `PATH`, plus `network = true` in `mod.toml`. On first use the mod downloads `yt-dlp` and Deno into `mods/.pengvin/data/custom-radio/tools/`; playback downloads are cached under `cache/` (default limit 2048 MiB, configurable under **Music sources → YouTube cache size**).
+- If a link shows `Checking` or fails, check the log at `~/.local/share/PengVIn/mods/.pengvin/logs/custom-radio.log` for lines beginning with `youtube:` and ensure the log contains `host program helper connected` and `youtube: N song(s) in ...`.
+
+### Streaming apps, Plex and Subsonic
+
+- **Spotify / Apple Music / TIDAL** are enabled under **F2 → Music sources** (`spotify`, `apple_music`, `tidal`). Start the matching desktop player first; the mod reads its song metadata and cover through the system media integration (MPRIS/PipeWire) and can launch the app when selected if **Open ... if closed** is enabled. While a source is active and before a song cover is available, the radio wheel shows that source's logo; radio off or the default Custom source shows the Custom Radio logo.
+- **Plex**: fill in `mods/.pengvin/data/custom-radio/plex.txt` (`server=`, `token=`, optional `cache_mb=`) and put `*` for every playlist, `library` for the whole library, or one playlist name per line. Keep the token private. Restart the game after changing it.
+- **Subsonic / Navidrome / Gonic**: fill in `mods/.pengvin/data/custom-radio/subsonic.ini` (`server=`, `username=`, `password=`, then `library=`, `shuffle=`, `playlist=`, `max_bitrate=`, `cache_mb=`). Use an `https://` address outside your home network and keep the file private. Restart the game after changing it.
+- Plex and Subsonic keep their own download caches under `mods/.pengvin/data/custom-radio/cache/` and work through the same host network helper (`network = true`).
+
+## Requirements
+
+- PengVIn running GTA VI 1.0.2.1 (native Linux mod ABI).
+- `ffmpeg` and `curl` on `PATH` for YouTube / YouTube Music / SoundCloud sources. The first use downloads yt-dlp and Deno into the mod data folder. `network = true` in `mod.toml` is required so PengVIn's program helper can give the downloader network access; the game itself runs in an isolated network namespace.
+- Local files, Plex and Subsonic work without YouTube tools. Spotify/Apple Music/TIDAL use the existing system media integration.
+
+## Build and community packaging
+
+From this folder:
+
+```sh
+cargo build --release --manifest-path Cargo.toml
+```
+
+The library is written to `target/release/libcustom_radio.so`. The standalone `[profile.quick]` is also defined, so the PengVIn community repository builds it with:
+
+```sh
+cargo build --profile quick --manifest-path custom-radio/Cargo.toml
+```
+
+For the PengVIn community mods repository:
+
+- Put the full source tree in `custom-radio/`, including `upstream/` because `src/lib.rs` embeds `upstream/package/plugins/gta6-custom-radio/custom-index.lsix` and `dj-index.lsix` with `include_bytes!` at compile time. The community `build.sh` `stage_mod` excludes `upstream/`, `src/`, `port/`, etc. from the final package; it ships `mod.toml`, `libcustom_radio.so`, `LICENSE` and `README.md`.
+- Add `"custom-radio"` to the root `Cargo.toml` workspace `exclude` list.
+- Add `"custom-radio:libcustom_radio.so"` to the `STANDALONE_MODS` list in `build.sh`.
+- Add a `catalog.json` entry with `"id": "custom-radio"`, `"name": "Custom Radio"`, `"library": "libcustom_radio.so"`, `"path": "custom-radio"`, `"workspace": false`, `"cxx": true`, `"category": "Audio"`, `"requires": []`, and the upstream URL `https://github.com/kunaiss/GTA-6-Custom-Radio-Station`.
+- Keep the packaged `mod.toml` at `enabled = false` and `network = true`; note the `ffmpeg` / `curl` requirement and that it conflicts with other mods that add or replace radio stations (Spotify Radio, VISE radio mods, Nightwave Plaza Radio, YouTube Music Radio).
+
+Build dependencies: C++20 compiler, `pkg-config`, Rust 1.100+, and development packages for `dbus-1`, `libpipewire-0.3`, `libcurl`, OpenSSL, `libavformat`/`libavcodec`/`libavutil`/`libswresample`, `gdk-pixbuf-2.0`, and `taglib`. Building from a clean checkout needs the Cargo registry available once for `cc` and `pkg-config` build dependencies.
+
+## Troubleshooting
+
+- Log file: `~/.local/share/PengVIn/mods/.pengvin/logs/custom-radio.log`. Debug logging is **off by default** for performance; enable **F2 → Advanced → Diagnostics → Debug logging** (or set `logging=1` in `radio.ini`) before reproducing an issue.
+- YouTube sources: look for `host program helper connected`, `youtube: yt-dlp ready`, `youtube: deno ready`, `youtube: reading <url>` and `youtube: N song(s) in <url>`. Tools live in `mods/.pengvin/data/custom-radio/tools/`; `ffmpeg` and `curl` must be on `PATH`.
+- Local music is not listed: confirm files use a supported extension, are readable, and are inside `mods/.pengvin/data/custom-radio/music/` (following symlinks). Use the F2 menu's rescan action after adding files if the watcher missed a change.
+- Radio wheel shows no logo or the wrong source logo: confirm the installed `libcustom_radio.so` is from the latest build and the radio source is selected (radio off intentionally shows the Custom Radio logo).
+
+## Credits
+
+Original GTA6 Custom Radio by [kunaiss](https://github.com/kunaiss/GTA-6-Custom-Radio-Station). Built on GTA6-FM by [mastersword64](https://github.com/mastersword64/GTA6-FM) and VISE by [letilav0](https://github.com/letilav0/VISE). See [CREDITS.md](CREDITS.md) for the full provenance and contributor list.
+
+PengVIn native Linux port by **giritsu**.
+
+## License
+
+The new PengVIn port code (Rust ABI bridge, Linux platform layer and compatibility changes) is licensed under GPL-3.0-or-later (see [LICENSE](LICENSE)). Third-party components retain their own licenses under `upstream/` and `vendor/`; see [CREDITS.md](CREDITS.md).
+
+**Upstream licensing is unresolved.** The upstream `kunaiss/GTA-6-Custom-Radio-Station` repository has no root `LICENSE` file covering kunaiss's own code. Its README only names GPL-3.0-or-later for `third_party/radio-native/`, BSD for MinHook, OFL for fonts, and says the original GTA6-FM is provided *as-is for educational and personal use*. This port does not relicense, and cannot grant rights to, upstream-derived code or assets; do not redistribute those files until the upstream author clarifies their terms. No game executables or extracted game data are included.

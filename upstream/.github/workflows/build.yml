@@ -1,0 +1,244 @@
+name: build
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Build with the newest VISE release (v0.7.1, ABI 1.8). The plugin still runs on older VISE:
+      # it checks for the ABI 1.1 table itself and uses newer host functions only when they are there.
+      - name: Get VISE SDK (v0.7.1)
+        uses: actions/checkout@v4
+        with:
+          repository: letilav0/VISE
+          # Pin the release commit, not the development branch.
+          ref: 6f359b376706222300a758f69dd1b8b9cd391483
+          persist-credentials: false
+          path: vise-sdk-src
+
+      - name: Get VISE 0.4.0 (oldest supported host)
+        uses: actions/checkout@v4
+        with:
+          repository: letilav0/VISE
+          ref: 2f4381534b6f142341bb7283e406e90b96cc3905
+          persist-credentials: false
+          path: vise-040-src
+
+      - name: Install VISE SDK
+        run: |
+          cmake -S vise-sdk-src -B build/sdk
+          cmake --install build/sdk --prefix "${{ github.workspace }}/sdk-install"
+
+      # The pause handler is compiler-sensitive. Match VISE 0.4.0's VS 2022
+      # toolset in a separate build directory, without changing the mod build.
+      - name: VISE 0.4.0 pause menu compatibility
+        shell: pwsh
+        run: |
+          cmake -S tests -B build/pause -A x64 -T v143 -DGTA6CR_VISE_SOURCE="$env:GITHUB_WORKSPACE/vise-040-src"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build/pause --config Release --target gta6cr_vise_pause_contract --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          build/pause/Release/gta6cr_vise_pause_contract.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      # The pause menu callbacks against the newest VISE host (v0.7.1).
+      - name: VISE 0.7.1 pause menu API
+        shell: pwsh
+        run: |
+          cmake -S tests -B build/pause-api -A x64 -T v143 -DGTA6CR_VISE_SOURCE="$env:GITHUB_WORKSPACE/vise-sdk-src"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build/pause-api --config Release --target gta6cr_vise_pause_api --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          build/pause-api/Release/gta6cr_vise_pause_api.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Native Settings widget tests
+        run: cargo test --locked --release --target-dir build/rust-tests --manifest-path third_party/radio-native/Cargo.toml
+
+      - name: Configure
+        run: >
+          cmake -S . -B build/mod -A x64
+          -DCMAKE_PREFIX_PATH="${{ github.workspace }}/sdk-install"
+          -DVISE_ROOT="${{ github.workspace }}/vise-sdk-src"
+
+      - name: Build
+        run: cmake --build build/mod --config Release --parallel 4
+
+      - name: MP4 decoding, Subsonic and radio menu tests
+        run: |
+          cmake -S tests -B build/tests -A x64
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build/tests --config Release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          build/tests/Release/gta6cr_tests.exe tests/data
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          build/tests/Release/gta6cr_subsonic_tests.exe "$env:RUNNER_TEMP/subsonic-$([guid]::NewGuid())"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          build/tests/Release/gta6cr_menu_tests.exe package/plugins/gta6-custom-radio/radio.ini
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          build/tests/Release/gta6cr_switch_raster.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          build/tests/Release/gta6cr_menu_persistence.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Radio regression tests
+        shell: pwsh
+        run: |
+          cmake --build build/mod --config Release --target gta6cr_vise_abi gta6cr_menu_integration gta6cr_playback_tests --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          build/mod/Release/gta6cr_menu_integration.exe "$env:RUNNER_TEMP/menu-$([guid]::NewGuid())"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          build/mod/Release/gta6cr_menu_integration.exe --check-volume "$env:RUNNER_TEMP/volume-$([guid]::NewGuid())"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          build/mod/Release/gta6cr_menu_integration.exe --check-logo src/custom-default.png
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          build/mod/Release/gta6cr_menu_integration.exe --check-native
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          build/mod/Release/gta6cr_menu_integration.exe --check-blockers "$env:RUNNER_TEMP/blockers-$([guid]::NewGuid())"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          build/mod/Release/gta6cr_menu_integration.exe --check-focus
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          build/mod/Release/gta6cr_playback_tests.exe "$env:RUNNER_TEMP/playback-$([guid]::NewGuid())"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/GTA6-Custom-Radio | Out-Null
+          Copy-Item -Recurse package/* dist/GTA6-Custom-Radio/
+          Copy-Item third_party/radio-native/LICENSE dist/GTA6-Custom-Radio/LICENSE-NativeUI.txt
+          Copy-Item third_party/minhook/LICENSE.txt dist/GTA6-Custom-Radio/LICENSE-MinHook.txt
+          Copy-Item build/mod/modules/Release/gta6-custom-radio.asi dist/GTA6-Custom-Radio/plugins/
+          build/mod/Release/gta6cr_vise_abi.exe (Resolve-Path dist/GTA6-Custom-Radio/plugins/gta6-custom-radio.asi).Path
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Set-Content dist/GTA6-Custom-Radio/SOURCE.txt "https://github.com/$env:GITHUB_REPOSITORY/tree/$env:GITHUB_SHA"
+          Copy-Item VERSION dist/GTA6-Custom-Radio/
+          Copy-Item installer/Install-GTA6-Custom-Radio.cmd dist/GTA6-Custom-Radio/
+          Compress-Archive -Path dist/GTA6-Custom-Radio -DestinationPath dist/GTA6-Custom-Radio.zip
+          ./tests/installer_payload.ps1 dist/GTA6-Custom-Radio.zip
+          Get-ChildItem -Recurse dist | ForEach-Object FullName
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GTA6-Custom-Radio
+          path: dist/GTA6-Custom-Radio.zip
+          if-no-files-found: error
+
+      # Test builds from dev: plugin saved to the test-build branch (fetchable with git).
+      - name: Publish test build (dev only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+        shell: bash
+        run: |
+          mkdir pub
+          cp dist/GTA6-Custom-Radio/plugins/gta6-custom-radio.asi pub/
+          cp dist/GTA6-Custom-Radio/{LICENSE-NativeUI.txt,LICENSE-MinHook.txt,SOURCE.txt} pub/
+          cd pub
+          git init -q
+          git checkout -q -b test-build
+          git add gta6-custom-radio.asi LICENSE-NativeUI.txt LICENSE-MinHook.txt SOURCE.txt
+          git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -qm "test build from ${GITHUB_SHA}"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" test-build
+
+  installer-test:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: GTA6-Custom-Radio
+          path: candidate
+
+      - name: Installer parses
+        shell: pwsh
+        run: |
+          $src = Get-Content -Raw installer/Install-GTA6-Custom-Radio.cmd
+          $m = '#__GTA6CR_' + 'PS_START__'
+          $code = $src.Substring($src.IndexOf($m) + $m.Length)
+          $errs = $null; $tokens = $null
+          [void][System.Management.Automation.Language.Parser]::ParseInput($code, [ref]$tokens, [ref]$errs)
+          if ($errs.Count) { $errs | ForEach-Object { Write-Host "$($_.Extent.StartLineNumber): $($_.Message)" }; exit 1 }
+          Write-Host "parsed OK"
+
+      - name: Install, update and uninstall into a test runner folder
+        shell: pwsh
+        env:
+          GTA6CR_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'Larp'
+          $bin = Join-Path $root 'bin'
+          New-Item -ItemType Directory -Force $bin | Out-Null
+          Set-Content (Join-Path $bin 'larp.exe') 'test'
+          Expand-Archive candidate/GTA6-Custom-Radio.zip candidate
+          $cmd = (Resolve-Path candidate/GTA6-Custom-Radio/Install-GTA6-Custom-Radio.cmd).Path
+          function Run($a) { & cmd.exe /c "`"$cmd`" $a"; if ($LASTEXITCODE -ne 0) { throw "installer exit $LASTEXITCODE for: $a" } }
+
+          Run "/install `"$root`""
+          $must = 'xinput1_4.dll','vise_core.dll','vise-bundle.json','vise.ini','plugins\gta6-custom-radio.asi',
+                  'plugins\gta6-custom-radio\custom-index.lsix','plugins\gta6-custom-radio\dj-index.lsix',
+                  'plugins\gta6-custom-radio\radio.ini','plugins\gta6-custom-radio\youtube.txt',
+                  'plugins\gta6-custom-radio\README.txt','plugins\gta6-custom-radio\.installed-version',
+                  'plugins\gta6-custom-radio\fonts\Barlow-SemiBold.ttf','plugins\gta6-custom-radio\fonts\BarlowCondensed-Bold.ttf',
+                  'plugins\gta6-custom-radio\fonts\barlow-OFL.txt','plugins\gta6-custom-radio\music'
+          foreach ($f in $must) { if (-not (Test-Path (Join-Path $bin $f))) { throw "missing after install: $f" } }
+          if (-not (Select-String -Path (Join-Path $bin 'vise.ini') -Pattern '^\s*enable_overlay\s*=\s*true' -Quiet)) { throw 'vise.ini has no enable_overlay = true' }
+          if (Get-ChildItem -Recurse $bin -Filter *.zip) { throw 'a zip was left in the runner folder' }
+          $bundle = Get-Content (Join-Path $bin 'vise-bundle.json') -Raw | ConvertFrom-Json
+          $abi = [version]$bundle.abi
+          if ($abi.Major -ne 1 -or $abi.Minor -lt 1) { throw "Incompatible VISE runner ABI: $($bundle.abi)" }
+          Write-Host "VISE: $($bundle.version) (ABI $abi)  mod: $(Get-Content (Join-Path $bin 'plugins\gta6-custom-radio\.installed-version'))"
+
+          # Update: your settings stay.
+          Add-Content (Join-Path $bin 'plugins\gta6-custom-radio\radio.ini') 'volume=77 ; mine'
+          Run "/install `"$bin`""
+          if (-not (Select-String -Path (Join-Path $bin 'plugins\gta6-custom-radio\radio.ini') -Pattern 'volume=77 ; mine' -SimpleMatch -Quiet)) { throw 'update overwrote radio.ini' }
+
+          # Uninstall: the plugin goes, your folder stays (no questions asked), VISE stays.
+          Run "/uninstall `"$bin`""
+          if (Test-Path (Join-Path $bin 'plugins\gta6-custom-radio.asi')) { throw 'asi still there after uninstall' }
+          if (-not (Test-Path (Join-Path $bin 'plugins\gta6-custom-radio\radio.ini'))) { throw 'uninstall deleted the settings' }
+          if (-not (Test-Path (Join-Path $bin 'vise_core.dll'))) { throw 'uninstall removed VISE' }
+          Write-Host 'installer test passed'
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: installer-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: GTA6-Custom-Radio
+          path: dist
+
+      # Publish the exact ZIP and installer that passed both Windows jobs.
+      - name: Publish release (once per VERSION, from main)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          VER="v$(tr -d ' \r\n' < VERSION)"
+          if gh release view "$VER" >/dev/null 2>&1; then
+            # "[republish]" in the commit message replaces the release (and its tag) of the same version.
+            if [[ "$COMMIT_MSG" == *"[republish]"* ]]; then
+              gh release delete "$VER" --cleanup-tag --yes
+            else
+              echo "Release $VER already exists; bump VERSION (or commit with [republish]) to publish."
+              exit 0
+            fi
+          fi
+          unzip -p dist/GTA6-Custom-Radio.zip GTA6-Custom-Radio/Install-GTA6-Custom-Radio.cmd > dist/Install-GTA6-Custom-Radio.cmd
+          test -s dist/Install-GTA6-Custom-Radio.cmd
+          gh release create "$VER" dist/GTA6-Custom-Radio.zip dist/Install-GTA6-Custom-Radio.cmd --target "$GITHUB_SHA" \
+            --title "GTA6 Custom Radio $VER" --notes-file .github/release_notes.md

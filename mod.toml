@@ -1,0 +1,8 @@
+name = "Custom Radio"
+author = "kunaiss (PengVIn native port by giritsu)"
+version = "1.9.2"
+abi = "1.4"
+description = "Native PengVIn port of GTA6 Custom Radio: local files, YouTube/YouTube Music/SoundCloud, Plex, Subsonic and streaming apps through the game's radio, with the full native settings menu (F2)."
+library = "libcustom_radio.so"
+network = true
+enabled = false

@@ -1,0 +1,15 @@
+[package]
+name = "radio-native"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[profile.release]
+panic = "abort"
+
+[dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Memory"] }
