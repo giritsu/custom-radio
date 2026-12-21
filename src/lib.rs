@@ -342,6 +342,20 @@ fn observed_flags(s: &Services) -> u32 {
     flags
 }
 
+fn cstr_field(bytes: &[u8]) -> &str {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    std::str::from_utf8(&bytes[..end]).unwrap_or("")
+}
+
+fn sync_appearance(playback: &backend::PlaybackInfo) {
+    let station = cstr_field(&playback.station);
+    if !station.is_empty() {
+        station_label::set_name(station);
+        metadata::set_station_name(station);
+    }
+    wheel::sync_custom_logo(cstr_field(&playback.custom_logo));
+}
+
 fn process_input(
     s: &Services,
     runtime: usize,
@@ -365,6 +379,7 @@ fn process_input(
     }
     let info = backend::info(runtime);
     let playback = backend::playback(runtime);
+    sync_appearance(&playback);
     let header = menu::update(
         runtime,
         &info,
@@ -548,6 +563,8 @@ pub(crate) fn initialize(s: Services, hooks: &Hooks) -> bool {
         ));
         return false;
     }
+    wheel::set_data_dir(&data_dir);
+    sync_appearance(&backend::playback(runtime));
     input::start(s);
     *CONTROLLER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Controller {
         audio,

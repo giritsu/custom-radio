@@ -225,6 +225,7 @@ struct Runtime {
     std::string cached_lyric;
     bool cached_lyric_synced = false;
     bool station_name_synced = false;
+    bool custom_logo_synced = false;
     uint64_t skip_request_ms = 0;
     bool custom_selected = false;
     bool heard_logged = false;
@@ -264,6 +265,7 @@ struct Runtime {
     CoverArt artwork;
     Lyrics lyrics;
     std::string station_name = "Custom";
+    std::string custom_logo = "logo.png";
     std::atomic_bool xbox_prompts{true};
     bool menu_open = false;
     float dialogue_gain = 1.0f;
@@ -1029,6 +1031,11 @@ void Runtime::accept_lists()
 void Runtime::publish(const sr_state& state)
 {
     custom_selected = (state.flags & (SR_VALID | SR_SELECTED | SR_POWERED)) == (SR_VALID | SR_SELECTED | SR_POWERED);
+    // Gameplay HUD (Now Playing card & lyrics) follows direct listening in the player's
+    // own vehicle / headphones, mirroring upstream's g_custom_live; parked cars outside
+    // and nearby world radios keep audio active without popping up on-foot HUD overlays.
+    const bool direct_listening = custom_selected &&
+        (state.flags & (SR_INTERIOR | SR_HEADPHONES | SR_PORTABLE)) != 0;
     const bool was = last_powered;
     last_powered = custom_selected;
     SpatialParams placement{};
@@ -1172,13 +1179,18 @@ void Runtime::publish(const sr_state& state)
     }
     if (skip_pending.load() && platform::ticks() - skip_request_ms > 5000) skip_pending.store(false);
     std::string lyric_line;
-    if (g_cfg.lyrics) {
+    if (g_cfg.lyrics && direct_listening) {
         lyric_line = lyrics.tick(cached_np.title, cached_np.artist, len_s, pos_s + g_cfg.lyrics_offset_ms / 1000.0);
     }
     const bool station_changed = !station_name_synced || station_name != g_cfg.station_name;
     if (station_changed) {
         station_name = g_cfg.station_name;
         station_name_synced = true;
+    }
+    const bool logo_changed = !custom_logo_synced || custom_logo != g_cfg.custom_logo;
+    if (logo_changed) {
+        custom_logo = g_cfg.custom_logo;
+        custom_logo_synced = true;
     }
     const int current_engine_station = g_engine.station_index();
     std::lock_guard lock(info_mutex);
@@ -1196,13 +1208,14 @@ void Runtime::publish(const sr_state& state)
     info.source_media = source_media;
     playback.position = std::max(0.0, pos_s);
     playback.duration = std::max(0.0, len_s);
-    playback.active = custom_selected ? 1u : 0u;
+    playback.active = direct_listening ? 1u : 0u;
     playback.playing = audible ? 1u : 0u;
     playback.paused = (custom_selected && !audible) ? 1u : 0u;
     playback.source_index = current_engine_station >= 0
         ? static_cast<uint32_t>(std::max(0, g_engine.visible_pos(current_engine_station))) + 1u : 0u;
     playback.source_count = static_cast<uint32_t>(std::max(0, g_engine.visible_count()));
     if (station_changed) copy_text(playback.station, station_name);
+    if (logo_changed) copy_text(playback.custom_logo, custom_logo);
     if (current_engine_station != cached_source_station) {
         cached_source_station = current_engine_station;
         if (current_engine_station >= 0) {
@@ -1223,7 +1236,7 @@ void Runtime::publish(const sr_state& state)
     playback.show_lyrics = g_cfg.lyrics ? 1u : 0u;
     playback.show_song_bar = g_cfg.song_bar ? 1u : 0u;
     playback.lyrics_track = g_cfg.lyrics_track ? 1u : 0u;
-    playback.wheel = (state.flags & SR_WHEEL) ? 1u : 0u;
+    playback.wheel = (custom_selected && (state.flags & SR_WHEEL) != 0) ? 1u : 0u;
     playback.now_seconds = std::clamp(g_cfg.now_playing_seconds, 0.5f, 10.0f);
     playback.now_x = std::clamp(g_cfg.now_playing_x, 0.0f, 1.0f);
     playback.now_y = std::clamp(g_cfg.now_playing_y, 0.0f, 1.0f);
@@ -1344,6 +1357,12 @@ void Runtime::init(std::string config_error)
     load_state();
     g_cfg = load_config(data / "radio.ini");
     g_logging_enabled.store(g_cfg.logging, std::memory_order_release);
+    station_name = g_cfg.station_name;
+    custom_logo = g_cfg.custom_logo;
+    copy_text(playback.station, station_name);
+    copy_text(playback.custom_logo, custom_logo);
+    station_name_synced = true;
+    custom_logo_synced = true;
     build_sources();
     artwork.start(&log_line);
     lyrics.start(&log_line, platform::path_text(data));

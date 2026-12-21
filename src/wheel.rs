@@ -10,10 +10,12 @@ use pengvin_mod::overlay::Overlay;
 use std::{
     cell::RefCell,
     ffi::c_void,
+    path::{Path, PathBuf},
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    time::SystemTime,
 };
 const SCREEN: u32 = 0x2c790e9c;
 const TEXT: usize = 0x61a2c90;
@@ -35,6 +37,109 @@ const LOGO_KEYS: [u64; 4] = [
     0x544944414c4c4f31, // TIDALLO1
 ];
 const COVER_KEY: u64 = 0x53504f54434f5645;
+const MAX_LOGO_BYTES: usize = 4 * 1024 * 1024;
+const LOGO_POLL_NS: u64 = 2_000_000_000;
+
+struct LogoWatcher {
+    data_dir: Option<PathBuf>,
+    filename: String,
+    last_check_ns: u64,
+    file_len: u64,
+    modified: Option<SystemTime>,
+    loaded_custom: bool,
+}
+static LOGO_WATCHER: Mutex<LogoWatcher> = Mutex::new(LogoWatcher {
+    data_dir: None,
+    filename: String::new(),
+    last_check_ns: 0,
+    file_len: 0,
+    modified: None,
+    loaded_custom: false,
+});
+
+fn is_safe_logo_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 120
+        && name != "."
+        && name != ".."
+        && !name
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | ':' | '\0' | '\r' | '\n'))
+}
+
+fn looks_like_logo_image(bytes: &[u8]) -> bool {
+    if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return true;
+    }
+    if bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF] {
+        return true;
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return true;
+    }
+    false
+}
+
+pub fn set_data_dir(dir: &Path) {
+    let mut watcher = LOGO_WATCHER.lock().unwrap_or_else(|e| e.into_inner());
+    watcher.data_dir = Some(dir.to_path_buf());
+    watcher.last_check_ns = 0;
+}
+
+pub fn sync_custom_logo(raw_filename: &str) {
+    let name = raw_filename.trim();
+    let now_ns = now();
+    let mut watcher = LOGO_WATCHER.lock().unwrap_or_else(|e| e.into_inner());
+    let name_changed = watcher.filename != name;
+    if !name_changed && now_ns.saturating_sub(watcher.last_check_ns) < LOGO_POLL_NS {
+        return;
+    }
+    watcher.last_check_ns = now_ns;
+    if name_changed {
+        watcher.filename = name.to_string();
+        watcher.file_len = 0;
+        watcher.modified = None;
+    }
+    let path = if is_safe_logo_filename(name) {
+        watcher.data_dir.as_ref().map(|dir| dir.join(name))
+    } else {
+        None
+    };
+    if let Some(path) = path
+        && let Ok(meta) = std::fs::metadata(&path)
+        && meta.is_file()
+        && meta.len() > 0
+        && meta.len() <= MAX_LOGO_BYTES as u64
+    {
+        let len = meta.len();
+        let mtime = meta.modified().ok();
+        if watcher.loaded_custom && watcher.file_len == len && watcher.modified == mtime {
+            return;
+        }
+        if let Ok(bytes) = std::fs::read(&path)
+            && bytes.len() <= MAX_LOGO_BYTES
+            && looks_like_logo_image(&bytes)
+        {
+            if let Ok(mut art) = ART.lock() {
+                art.custom_logo = Some(bytes);
+                art.custom_logo_rev = art.custom_logo_rev.wrapping_add(1);
+            }
+            watcher.loaded_custom = true;
+            watcher.file_len = len;
+            watcher.modified = mtime;
+            return;
+        }
+    }
+    if watcher.loaded_custom {
+        if let Ok(mut art) = ART.lock() {
+            art.custom_logo = None;
+            art.custom_logo_rev = art.custom_logo_rev.wrapping_add(1);
+        }
+        watcher.loaded_custom = false;
+        watcher.file_len = 0;
+        watcher.modified = None;
+    }
+}
 #[derive(Clone, Copy, Default)]
 struct Rect {
     x: f32,
@@ -272,6 +377,9 @@ struct Art {
     uploaded: Option<u64>,
     cover: bool,
     logos: [bool; 4],
+    custom_logo: Option<Vec<u8>>,
+    custom_logo_rev: u64,
+    custom_logo_uploaded: Option<u64>,
     source_media: u32,
     flags: u32,
     tile: Tile,
@@ -301,6 +409,9 @@ static ART: Mutex<Art> = Mutex::new(Art {
     uploaded: None,
     cover: false,
     logos: [false; 4],
+    custom_logo: None,
+    custom_logo_rev: 0,
+    custom_logo_uploaded: None,
     source_media: 0,
     flags: 0,
     tile: Tile {
@@ -350,11 +461,51 @@ pub fn publish(runtime: *mut c_void, info: Option<&Info>, flags: u32) {
     }
 }
 unsafe fn load_logo(o: &Overlay, art: &mut Art, kind: usize) {
-    if kind >= LOGOS.len() || art.logos[kind] {
+    if kind >= LOGOS.len() {
         return;
     }
     let mut width = 0;
     let mut height = 0;
+    if kind == 0 {
+        if art.logos[0] && art.custom_logo_uploaded == Some(art.custom_logo_rev) {
+            return;
+        }
+        if art.logos[0] {
+            unsafe { (o.image_release_memory)(o.ctx, LOGO_KEYS[0]) };
+            art.logos[0] = false;
+        }
+        let mut loaded = false;
+        if let Some(custom) = art.custom_logo.as_deref() {
+            loaded = unsafe {
+                (o.image_load_memory)(
+                    o.ctx,
+                    LOGO_KEYS[0],
+                    custom.as_ptr(),
+                    custom.len(),
+                    &mut width,
+                    &mut height,
+                )
+            } != 0;
+        }
+        if !loaded {
+            loaded = unsafe {
+                (o.image_load_memory)(
+                    o.ctx,
+                    LOGO_KEYS[0],
+                    LOGO_CUSTOM.as_ptr(),
+                    LOGO_CUSTOM.len(),
+                    &mut width,
+                    &mut height,
+                )
+            } != 0;
+        }
+        art.logos[0] = loaded;
+        art.custom_logo_uploaded = Some(art.custom_logo_rev);
+        return;
+    }
+    if art.logos[kind] {
+        return;
+    }
     let bytes = LOGOS[kind];
     art.logos[kind] = unsafe {
         (o.image_load_memory)(
@@ -477,6 +628,9 @@ mod tests {
             uploaded: Some(42),
             cover: true,
             logos: [true; 4],
+            custom_logo: None,
+            custom_logo_rev: 0,
+            custom_logo_uploaded: Some(0),
             source_media: 0,
             flags: on,
             tile: Tile::default(),
@@ -599,5 +753,19 @@ mod tests {
         make(2206, TEXT, NAMES[0]);
         REGISTRY.with(|r| *r.borrow_mut() = None);
         assert_eq!(fields(&s, context, slots, count), None);
+    }
+
+    #[test]
+    fn custom_logo_validation_rejects_traversal_and_invalid_image_bytes() {
+        assert!(is_safe_logo_filename("logo.png"));
+        assert!(is_safe_logo_filename("my-station_2.jpg"));
+        for bad in ["", ".", "..", "../logo.png", "sub/logo.png", "a\\b.png", "c:logo.png"] {
+            assert!(!is_safe_logo_filename(bad), "should reject {bad:?}");
+        }
+        assert!(looks_like_logo_image(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+        assert!(looks_like_logo_image(&[0xFF, 0xD8, 0xFF, 0xE0]));
+        assert!(looks_like_logo_image(b"RIFF\x00\x00\x00\x00WEBP"));
+        assert!(!looks_like_logo_image(b"not an image"));
+        assert!(!looks_like_logo_image(&[]));
     }
 }

@@ -19,7 +19,7 @@
 {"long_show","Long hidden show","Playback & volume","1","bool","",0,0,true,Tier::ini,"Game sound: Custom plays over one 83-minute show, so it rarely changes."},
 {"custom_text","Use custom station text","Wheel & appearance","1","bool","",0,0,true,Tier::ini,"Gives Custom its own name and song text on the radio wheel."},
 {"station_icon","Station icon","Wheel & appearance","-1","int","",-1,22,true,Tier::ini,"Chooses the built-in logo to use if a custom image is not loaded."},
-{"custom_logo","Custom logo filename","Wheel & appearance","logo.png","text","",0,0,true,Tier::ini,"Image in the radio folder. Leave blank to use the built-in icon.","Loaded at startup. Without a personal logo.png, the default uses the bundled CUSTOM artwork."},
+{"custom_logo","Custom logo filename","Wheel & appearance","logo.png","text","",0,0,false,Tier::regular,"Image in the mod data folder (PNG/JPEG). Leave blank to use the built-in icon.","Put the image in mods/.pengvin/data/custom-radio/ (default: logo.png). Changes apply live; without a personal file, the bundled CUSTOM artwork is used."},
 {"mute_game_radio","Mute game radio","Playback & volume","1","bool","",0,0,false,Tier::ini,"Quiets the car's built-in radio while the mod's own player is active."},
 {"song_lines","Show song details","Wheel & appearance","1","bool","",0,0,false,Tier::regular,"Show the song title and artist below the station name.","Reopen the radio wheel to see the change."},
 {"show_song","Show song","Wheel & appearance","1","bool","",0,0,true,Tier::ini,"Allows song information in the main label via the wheel text template."},

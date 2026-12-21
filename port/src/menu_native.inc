@@ -562,17 +562,26 @@ void NativePane::draft_rows(){
     const auto f=menu.spec;
     if(shortcut(*f)){binding_rows(*f);mark_input();return;}
     const std::string title=f->label;
-    if(f->key=="station_name"){
+    if(f->key=="station_name" || f->key=="custom_logo"){
+        const bool is_logo = f->key=="custom_logo";
         const auto& name=menu.draft;
-        const auto detail="Type a new name, paste one, or pick characters with Character and Insert character.\n\nEnter: Save\nEsc: Cancel\nBackspace: Delete a character\n\nNew name: "+
-            (name.empty()?std::string("(empty)"):name)+"\nCurrent: "+menu.original+"\nDefault: "+f->def;
-        action(title,"save",name.empty()?"Enter a name":"Save: "+name,detail);
+        const auto detail=is_logo
+            ? "Type an image filename inside mods/.pengvin/data/custom-radio/ (e.g. logo.png), or leave blank for the built-in icon.\n\nEnter: Save\nEsc: Cancel\nBackspace: Delete a character\n\nNew file: "+
+              (name.empty()?std::string("(built-in icon)"):name)+"\nCurrent: "+(menu.original.empty()?std::string("(built-in icon)"):menu.original)+"\nDefault: "+f->def
+            : "Type a new name, paste one, or pick characters with Character and Insert character.\n\nEnter: Save\nEsc: Cancel\nBackspace: Delete a character\n\nNew name: "+
+              (name.empty()?std::string("(empty)"):name)+"\nCurrent: "+menu.original+"\nDefault: "+f->def;
+        action(title,"save",
+               is_logo ? (name.empty()?"Save (built-in icon)":"Save: "+name)
+                       : (name.empty()?"Enter a name":"Save: "+name),
+               detail);
         // A controller can't type: pick characters one at a time, as the number fields do.
         add(current_tab,title,"picker","Character: "+picker_label(picker),detail,
             NativeRow::choice,picker,backspace_key,true);
         action(title,"append","Insert character",detail);
-        action(title,"paste","Paste name",detail);
+        action(title,"paste",is_logo?"Paste filename":"Paste name",detail);
         action(title,"clear","Clear",detail);
+        action(title,"default","Restore default",detail,!menu.capturing() &&
+               (differs_from_default(*f,menu.setting(*f)) || differs_from_default(*f,menu.draft)));
         action(title,"cancel","Cancel",detail);
         mark_input();
         return;

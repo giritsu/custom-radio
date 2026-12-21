@@ -121,6 +121,6 @@ PengVIn native Linux port by **giritsu**.
 
 ## License
 
-The new PengVIn port code (Rust ABI bridge, Linux platform layer and compatibility changes) is licensed under GPL-3.0-or-later (see [LICENSE](LICENSE)). Third-party components retain their own licenses under `upstream/` and `vendor/`; see [CREDITS.md](CREDITS.md).
+This port and the upstream [GTA6 Custom Radio](https://github.com/kunaiss/GTA-6-Custom-Radio-Station) codebase (licensed under GPL-3.0-or-later since upstream commit `3e3dbe3`) are free software under the **GNU General Public License v3.0 or later** (see [LICENSE](LICENSE)).
 
-**Upstream licensing is unresolved.** The upstream `kunaiss/GTA-6-Custom-Radio-Station` repository has no root `LICENSE` file covering kunaiss's own code. Its README only names GPL-3.0-or-later for `third_party/radio-native/`, BSD for MinHook, OFL for fonts, and says the original GTA6-FM is provided *as-is for educational and personal use*. This port does not relicense, and cannot grant rights to, upstream-derived code or assets; do not redistribute those files until the upstream author clarifies their terms. No game executables or extracted game data are included.
+The license covers the mod's own code only, not GTA VI or anything derived from the game (such as game music, sounds, station/song data, names, logos, or song fingerprint index files like `.lsix`), which belong to Rockstar Games and Take-Two Interactive. No game executables or extracted game audio are included. Third-party components retain their own licenses under `upstream/` and `vendor/`; see [CREDITS.md](CREDITS.md).

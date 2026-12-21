@@ -196,6 +196,7 @@ pub struct PlaybackInfo {
     pub station: [u8; 256],
     pub source_name: [u8; 256],
     pub lyric: [u8; 1024],
+    pub custom_logo: [u8; 128],
 }
 impl Default for PlaybackInfo {
     fn default() -> Self {
@@ -233,6 +234,7 @@ impl Default for PlaybackInfo {
             station: [0; 256],
             source_name: [0; 256],
             lyric: [0; 1024],
+            custom_logo: [0; 128],
         }
     }
 }

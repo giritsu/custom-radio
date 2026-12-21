@@ -46,12 +46,14 @@ pub struct Hints {
 struct Ui {
     on_foot: bool,
     powered: bool,
+    station: Vec<u8>,
     info: Info,
     hints: Hints,
 }
 static UI: Mutex<Ui> = Mutex::new(Ui {
     on_foot: false,
     powered: false,
+    station: Vec::new(),
     info: Info {
         size: 0,
         abi: 0,
@@ -107,6 +109,22 @@ pub fn publish(info: Option<Info>, flags: u32) {
     ui.powered = radio_on(flags);
     if let Some(info) = info {
         ui.info = info;
+    }
+}
+pub fn set_station_name(name: &str) {
+    let clean = crate::station_label::sanitize_name(name);
+    let mut bytes = clean.into_bytes();
+    bytes.push(0);
+    let mut ui = UI.lock().unwrap_or_else(|e| e.into_inner());
+    if ui.station != bytes {
+        ui.station = bytes;
+    }
+}
+fn active_station_bytes(ui: &Ui) -> Vec<u8> {
+    if ui.station.is_empty() {
+        b"Custom Radio\0".to_vec()
+    } else {
+        ui.station.clone()
     }
 }
 pub fn validate(s: &Services) -> bool {
@@ -269,12 +287,19 @@ fn name(s: &Services, widget: usize) -> Option<u32> {
     }
     s.u32(widget + 0x134)
 }
-fn ours(text: &[u8]) -> bool {
+fn ours_with(text: &[u8], station: &[u8]) -> bool {
+    let expected = station.strip_suffix(&[0]).unwrap_or(station);
     text.strip_suffix(&[0]).is_some_and(|t| {
-        t.eq_ignore_ascii_case(b"Custom Radio")
+        (!expected.is_empty() && t.eq_ignore_ascii_case(expected))
+            || t.eq_ignore_ascii_case(b"Custom")
+            || t.eq_ignore_ascii_case(b"Custom Radio")
             || t.eq_ignore_ascii_case(b"Spotify")
             || t.eq_ignore_ascii_case(b"Spotify Radio")
     })
+}
+#[cfg(test)]
+fn ours(text: &[u8]) -> bool {
+    ours_with(text, b"Custom Radio\0")
 }
 fn registry(s: &Services, context: usize) -> Option<(usize, usize)> {
     let count = s.u32(context + 0x12e4)? as usize;
@@ -301,11 +326,11 @@ fn bounded(value: &[u8]) -> Vec<u8> {
     v.push(0);
     v
 }
-fn owned(s: &Services, context: usize, label: usize) -> bool {
+fn owned(s: &Services, context: usize, label: usize, station: &[u8]) -> bool {
     crate::wheel::selected(s, context).unwrap_or_else(|| {
         live(s, context, label, MEDIA)
             .and_then(|w| text(s, w))
-            .is_some_and(|v| ours(&v))
+            .is_some_and(|v| ours_with(&v, station))
     })
 }
 fn bind(
@@ -315,8 +340,9 @@ fn bind(
     index: usize,
     expected: u32,
     value: &[u8],
+    station: &[u8],
 ) -> Option<()> {
-    if !owned(s, context, label) {
+    if !owned(s, context, label, station) {
         return None;
     }
     let widget = live(s, context, index, expected)?;
@@ -325,7 +351,7 @@ fn bind(
         return Some(());
     }
     s.call(0x22b8850, &[widget as u64, &TEXT as *const _ as u64])?;
-    if live(s, context, index, expected)? != widget || !owned(s, context, label) {
+    if live(s, context, index, expected)? != widget || !owned(s, context, label, station) {
         return None;
     }
     s.call(0xb84d20, &[widget as u64, value.as_ptr() as u64])?;
@@ -361,7 +387,7 @@ fn bind(
     s.call(0x22b8850, &[widget as u64, &RAW as *const _ as u64])?;
     Some(())
 }
-fn clear_written(s: &Services, context: usize, label: usize) {
+fn clear_written(s: &Services, context: usize, label: usize, station: &[u8]) {
     let written = WRITTEN.with(|w| std::mem::take(&mut *w.borrow_mut()));
     for (entry, expected) in written.into_iter().zip([MEDIA, SONG, ARTIST]) {
         let Some(entry) = entry else { continue };
@@ -375,7 +401,7 @@ fn clear_written(s: &Services, context: usize, label: usize) {
             || registry(s, context).map(|r| r.0) != Some(entry.slots)
             || live(s, context, entry.index, expected) != Some(entry.widget)
             || text(s, entry.widget).as_deref() != Some(entry.value.as_slice())
-            || owned(s, context, label)
+            || owned(s, context, label, station)
             || (expected == SONG && entry.value == b"OFF\0")
         {
             continue;
@@ -395,9 +421,9 @@ fn clear_written(s: &Services, context: usize, label: usize) {
 }
 fn refresh(s: &Services, context: usize) -> Option<()> {
     let (slots, count) = registry(s, context)?;
-    let (info, powered) = {
+    let (info, powered, station) = {
         let ui = UI.try_lock().ok()?;
-        (ui.info.clone(), ui.powered)
+        (ui.info.clone(), ui.powered, active_station_bytes(&ui))
     };
     let Some(fields) = crate::wheel::fields(s, context, slots, count) else {
         return Some(());
@@ -427,7 +453,7 @@ fn refresh(s: &Services, context: usize) -> Option<()> {
     }
     crate::wheel::update(s, context);
     let label = fields[0]?;
-    let preview = owned(s, context, label);
+    let preview = owned(s, context, label, &station);
     hint.station = if preview { 1 } else { 2 };
     hint.label_at = if hint.station == 1 { now } else { 0 };
     if let Some(song) = fields[1] {
@@ -449,12 +475,12 @@ fn refresh(s: &Services, context: usize) -> Option<()> {
         }
     }
     if !preview {
-        clear_written(s, context, label);
+        clear_written(s, context, label, &station);
         return Some(());
     }
     // The powered-off wheel uses a generic native label even over Spotify.
     // Its original value is restored along with the track fields on detune.
-    bind(s, context, label, label, MEDIA, b"Custom Radio\0")?;
+    bind(s, context, label, label, MEDIA, &station, &station)?;
     let song = fields[1]?;
     let mut title = if powered {
         bounded(&info.title)
@@ -472,9 +498,9 @@ fn refresh(s: &Services, context: usize) -> Option<()> {
         title = bounded(&title);
     }
     let title = if title == [0] { b" \0".to_vec() } else { title };
-    bind(s, context, label, song, SONG, &title)?;
+    bind(s, context, label, song, SONG, &title, &station)?;
     if let Some(artist) = fields[2] {
-        bind(s, context, label, artist, ARTIST, b" \0")?;
+        bind(s, context, label, artist, ARTIST, b" \0", &station)?;
     }
     Some(())
 }
@@ -502,7 +528,8 @@ unsafe extern "C" fn observe_update(_user: usize, regs: *mut Regs) {
         }
         let now = now() / 1_000_000;
         if n == MEDIA {
-            let station = if ours(&value) { 1 } else { 2 };
+            let active = active_station_bytes(&ui);
+            let station = if ours_with(&value, &active) { 1 } else { 2 };
             if ui.hints.station != station {
                 ui.hints = Hints::default();
             }
@@ -734,6 +761,10 @@ mod tests {
     fn only_spotify_labels_receive_track_metadata() {
         assert!(super::ours(b"Spotify Radio\0"));
         assert!(super::ours(b"Custom Radio\0"));
+        assert!(super::ours(b"Custom\0"));
+        assert!(super::ours_with(b"Giritsu FM\0", b"Giritsu FM\0"));
+        assert!(super::ours_with(b"giritsu fm\0", b"Giritsu FM\0"));
+        assert!(!super::ours_with(b"WKTT\0", b"Giritsu FM\0"));
         for text in [
             b"WKTT\0".as_slice(),
             b"NSLV\0",

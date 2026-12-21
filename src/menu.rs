@@ -2278,9 +2278,12 @@ fn paint_queue<F: Fn(HitRect) -> bool>(
     );
 }
 
+const HUD_REARM_NS: u64 = 250_000_000;
+
 #[derive(Default)]
 struct HudTracker {
     active: bool,
+    inactive_since_ns: u64,
     station: u64,
     title: u64,
     source_index: u32,
@@ -2288,11 +2291,58 @@ struct HudTracker {
 }
 static HUD: Mutex<HudTracker> = Mutex::new(HudTracker {
     active: false,
+    inactive_since_ns: 0,
     station: 0,
     title: 0,
     source_index: 0,
     shown_until_ns: 0,
 });
+
+impl HudTracker {
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        &mut self,
+        active: bool,
+        show_now: u32,
+        show_skip: bool,
+        station_hash: u64,
+        title_hash: u64,
+        source_index: u32,
+        has_title: bool,
+        now_ns: u64,
+        lifetime_ns: u64,
+    ) -> u64 {
+        if !active {
+            if self.inactive_since_ns == 0 {
+                self.inactive_since_ns = now_ns.max(1);
+            }
+            if now_ns.saturating_sub(self.inactive_since_ns) >= HUD_REARM_NS {
+                self.active = false;
+                self.shown_until_ns = 0;
+            }
+            return 0;
+        }
+        self.inactive_since_ns = 0;
+        let radio_changed = !self.active
+            || self.station != station_hash
+            || self.source_index != source_index;
+        let title_changed = self.title != title_hash;
+        if show_now > 0
+            && (radio_changed || (title_changed && (show_now >= 2 || show_skip)))
+        {
+            self.shown_until_ns = now_ns.saturating_add(lifetime_ns);
+        }
+        self.active = true;
+        self.station = station_hash;
+        self.title = title_hash;
+        self.source_index = source_index;
+        if show_now > 0 && now_ns < self.shown_until_ns && has_title {
+            self.shown_until_ns
+        } else {
+            0
+        }
+    }
+}
 
 fn fnv_continue(mut value: u64, bytes: &[u8]) -> u64 {
     for byte in bytes {
@@ -2343,35 +2393,26 @@ fn paint_hud(overlay: &Overlay, view: &View) {
         value = value.wrapping_mul(1099511628211);
         fnv_continue(value, artist.as_bytes())
     };
-    if playback.active == 0 {
-        let mut tracker = HUD.lock().unwrap_or_else(|e| e.into_inner());
-        tracker.active = false;
-        return;
-    }
+    let direct_active = playback.active != 0;
     let unit = (overlay.width / 1920.0).min(overlay.height / 1080.0);
-    let card_lifetime = playback.now_seconds.max(0.5) as f64 * 1_000_000_000.0;
+    let card_lifetime = (playback.now_seconds.max(0.5) as f64 * 1_000_000_000.0) as u64;
     let card_until = {
         let mut tracker = HUD.lock().unwrap_or_else(|e| e.into_inner());
-        let radio_changed = !tracker.active
-            || tracker.station != station_hash
-            || tracker.source_index != playback.source_index;
-        let title_changed = tracker.title != title_hash;
-        if playback.show_now > 0
-            && (radio_changed
-                || (title_changed && (playback.show_now >= 2 || playback.show_skip != 0)))
-        {
-            tracker.shown_until_ns = now_ns.saturating_add(card_lifetime as u64);
-        }
-        tracker.active = true;
-        tracker.station = station_hash;
-        tracker.title = title_hash;
-        tracker.source_index = playback.source_index;
-        if playback.show_now > 0 && now_ns < tracker.shown_until_ns && !title.is_empty() {
-            tracker.shown_until_ns
-        } else {
-            0
-        }
+        tracker.step(
+            direct_active,
+            playback.show_now,
+            playback.show_skip != 0,
+            station_hash,
+            title_hash,
+            playback.source_index,
+            !title.is_empty(),
+            now_ns,
+            card_lifetime,
+        )
     };
+    if !direct_active && playback.wheel == 0 {
+        return;
+    }
     if card_until != 0 {
         let mut opacity = 1.0;
         let left = (card_until - now_ns) as f64 / 1_000_000_000.0;
@@ -2589,7 +2630,7 @@ fn paint_hud(overlay: &Overlay, view: &View) {
         }
     }
 
-    if playback.show_lyrics != 0 && !lyric.is_empty() {
+    if direct_active && playback.show_lyrics != 0 && !lyric.is_empty() {
         let lyric_px = (playback.lyrics_size * overlay.height).max(10.0);
         let prefix_px = lyric_px * 0.86;
         let lyric_scale = font_scale(overlay, lyric_px);
@@ -2724,5 +2765,49 @@ mod tests {
         assert_eq!(filter_tracks(&rows, "night"), vec![0, 2]);
         assert_eq!(filter_tracks(&rows, "WEEKND"), vec![1]);
         assert_eq!(filter_tracks(&rows, "nonexistent"), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn hud_now_playing_requires_direct_listening_and_debounces_brief_flicker() {
+        let mut hud = HudTracker::default();
+        let life = 4_000_000_000u64;
+        let s1 = fnv(b"Custom");
+        let t1 = fnv(b"Song A");
+        let t2 = fnv(b"Song B");
+
+        // On foot / interior / parked car outside (active == false): never shows.
+        assert_eq!(hud.step(false, 1, false, s1, t1, 1, true, 1_000_000_000, life), 0);
+        assert_eq!(hud.step(false, 2, true, s1, t2, 1, true, 2_000_000_000, life), 0);
+
+        // Entering car on Custom: shows once for lifetime.
+        let until = hud.step(true, 1, false, s1, t1, 1, true, 10_000_000_000, life);
+        assert_eq!(until, 14_000_000_000);
+
+        // After card fades out, a 100 ms blip while driving must NOT re-trigger the popup.
+        assert_eq!(hud.step(true, 1, false, s1, t1, 1, true, 15_000_000_000, life), 0);
+        assert_eq!(hud.step(false, 1, false, s1, t1, 1, true, 15_050_000_000, life), 0);
+        assert_eq!(hud.step(true, 1, false, s1, t1, 1, true, 15_150_000_000, life), 0);
+
+        // Exiting car for >= 250 ms hides immediately and re-arms for next vehicle entry.
+        assert_eq!(hud.step(false, 1, false, s1, t1, 1, true, 20_000_000_000, life), 0);
+        assert_eq!(hud.step(false, 1, false, s1, t1, 1, true, 20_300_000_000, life), 0);
+        assert_eq!(
+            hud.step(true, 1, false, s1, t1, 1, true, 25_000_000_000, life),
+            29_000_000_000
+        );
+
+        // In mode 1, passive track rollover does not pop up, but skip does.
+        assert_eq!(hud.step(true, 1, false, s1, t2, 1, true, 30_000_000_000, life), 0);
+        assert_eq!(
+            hud.step(true, 1, true, s1, t1, 1, true, 31_000_000_000, life),
+            35_000_000_000
+        );
+
+        // In mode 2, every song change pops up while directly listening, but not on foot.
+        assert_eq!(
+            hud.step(true, 2, false, s1, t2, 1, true, 36_000_000_000, life),
+            40_000_000_000
+        );
+        assert_eq!(hud.step(false, 2, false, s1, t2, 1, true, 37_000_000_000, life), 0);
     }
 }

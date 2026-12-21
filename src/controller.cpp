@@ -181,6 +181,7 @@ struct ReceiverState {
     bool known = false;
     bool ours = false;
     bool powered = false;
+    bool definitely_other = false;
 };
 
 struct Candidate {
@@ -563,6 +564,7 @@ private:
         if (!station) return state;
         state.known = true;
         state.ours = *station == cloneAddress;
+        state.definitely_other = !state.ours;
         if (!state.ours) return state;
         std::uint8_t enabled = 0;
         const auto audible = callRva(b, RECEIVER_SOUND_ACTIVE, &*object, 1);
@@ -578,8 +580,11 @@ private:
         const auto powered = nativeBool(b, ENTITY_RADIO_ON, &entity.lo, 2);
         const auto tuned = scalar(b, ENTITY_TUNED, &entity.lo, 2);
         state.known = station.has_value() || powered.has_value() || tuned.has_value();
-        state.ours = (station && static_cast<std::uint32_t>(*station) == kCustomHash) ||
-                     (!station && tuned && static_cast<std::uint32_t>(*tuned) == kCustomHash);
+        const std::uint32_t st_hash = station ? static_cast<std::uint32_t>(*station) : 0u;
+        const std::uint32_t tuned_hash = tuned ? static_cast<std::uint32_t>(*tuned) : 0u;
+        state.ours = (st_hash == kCustomHash) || (st_hash == 0u && tuned_hash == kCustomHash);
+        state.definitely_other = (st_hash != 0u && st_hash != kCustomHash) ||
+                                 (st_hash == 0u && tuned_hash != 0u && tuned_hash != kCustomHash);
         // The reference determines an active player's receiver with this native.
         // Do not additionally gate it on the borrowed direct sound helper.
         state.powered = powered.value_or(false);
@@ -588,12 +593,22 @@ private:
 
     ReceiverState receiverState(const NativeBlock& b, Entity entity) const
     {
-        ReceiverState direct = directReceiver(b, entity);
-        ReceiverState native = nativeReceiver(b, entity);
-        direct.known |= native.known;
-        direct.ours |= native.ours;
-        direct.powered |= native.powered;
-        return direct;
+        const ReceiverState direct = directReceiver(b, entity);
+        const ReceiverState native = nativeReceiver(b, entity);
+        ReceiverState result;
+        result.known = direct.known || native.known;
+        const bool direct_ours = direct.ours && !native.definitely_other;
+        const bool native_ours = native.ours && !direct.definitely_other;
+        result.ours = direct_ours || native_ours;
+        result.definitely_other = !result.ours && (direct.definitely_other || native.definitely_other);
+        // Never combine `ours` from one source with `powered` from a source that
+        // reports a different station, while still allowing direct-clone identity
+        // with native power when silence_clone leaves direct sound inactive.
+        result.powered = result.ours &&
+            ((direct_ours && direct.powered) ||
+             (native_ours && native.powered) ||
+             (direct_ours && native.powered));
+        return result;
     }
 
     float worldLoudness(const NativeBlock& b, Entity entity) const
@@ -635,7 +650,7 @@ private:
             Vec3 position{};
             if (nativeCoords(b, worldEntity, position)) worldPosition = position;
             worldVolume = worldLoudness(b, worldEntity);
-        } else if (!receiver.ours && receiver.powered) {
+        } else if (receiver.definitely_other || (!receiver.ours && receiver.powered)) {
             worldTarget = false;
             return result;
         } else {

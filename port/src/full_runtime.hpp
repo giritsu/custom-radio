@@ -35,6 +35,7 @@ struct PlaybackInfo {
     char station[256];
     char source[256];
     char lyric[1024];
+    char custom_logo[128];
 };
 struct MenuHeader {
     uint32_t revision;
