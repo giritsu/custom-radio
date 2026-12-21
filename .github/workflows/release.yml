@@ -1,0 +1,185 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.9.2)"
+        required: true
+        default: "v1.9.2"
+        type: string
+      draft:
+        description: "Publish as draft release"
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: "Mark as pre-release"
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Package (${{ matrix.label }})
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: ubuntu24
+            label: Ubuntu 24.04 / Debian
+            image: ubuntu:24.04
+          - id: fedora
+            label: Fedora / Bazzite / Nobara
+            image: fedora:latest
+          - id: arch
+            label: Arch / CachyOS / SteamOS
+            image: archlinux:latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "Invalid release tag: $TAG (expected something like v1.9.2)" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies (Ubuntu 24.04)
+        if: matrix.id == 'ubuntu24'
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential pkg-config curl ca-certificates tar gzip \
+            libdbus-1-dev libpipewire-0.3-dev libcurl4-openssl-dev libssl-dev \
+            libavformat-dev libavcodec-dev libavutil-dev libswresample-dev \
+            libgdk-pixbuf-2.0-dev libtag1-dev
+
+      - name: Install dependencies (Fedora)
+        if: matrix.id == 'fedora'
+        run: |
+          dnf install -y \
+            gcc gcc-c++ pkgconf-pkg-config curl ca-certificates tar gzip \
+            dbus-devel pipewire-devel libcurl-devel openssl-devel \
+            libavformat-free-devel libavcodec-free-devel libavutil-free-devel libswresample-free-devel \
+            gdk-pixbuf2-devel taglib-devel
+
+      - name: Install dependencies (Arch Linux)
+        if: matrix.id == 'arch'
+        run: |
+          pacman -Sy --noconfirm archlinux-keyring || true
+          pacman -Syu --noconfirm --needed \
+            base-devel pkgconf curl ca-certificates tar gzip \
+            dbus pipewire openssl ffmpeg gdk-pixbuf2 taglib
+
+      - name: Install Rust stable
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Run unit tests
+        run: cargo test --lib
+
+      - name: Build release shared library
+        run: cargo build --release
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          ARCHIVE="custom-radio-${TAG}-linux-${{ matrix.id }}.tar.gz"
+          rm -rf dist stage
+          mkdir -p dist stage/custom-radio
+          cp mod.toml LICENSE README.md CREDITS.md target/release/libcustom_radio.so stage/custom-radio/
+          tar -czf "dist/${ARCHIVE}" -C stage custom-radio
+          ls -lh "dist/${ARCHIVE}"
+          readelf -d target/release/libcustom_radio.so | grep NEEDED || true
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.id }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            DRAFT="${{ inputs.draft }}"
+            PRERELEASE="${{ inputs.prerelease }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            DRAFT="false"
+            PRERELEASE="false"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "draft=$DRAFT" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Download built packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Custom Radio ${{ steps.meta.outputs.tag }}
+          draft: ${{ steps.meta.outputs.draft == 'true' }}
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          body: |
+            ### Downloads — pick the archive matching your Linux distro
+            - **Ubuntu 24.04 / Linux Mint / Pop!_OS / Debian**: `custom-radio-${{ steps.meta.outputs.tag }}-linux-ubuntu24.tar.gz`
+            - **Fedora / Bazzite / Nobara**: `custom-radio-${{ steps.meta.outputs.tag }}-linux-fedora.tar.gz`
+            - **Arch Linux / CachyOS / EndeavourOS / SteamOS**: `custom-radio-${{ steps.meta.outputs.tag }}-linux-arch.tar.gz`
+
+            ### Quick Install
+            ```sh
+            mkdir -p ~/.local/share/PengVIn/mods
+            tar -xzf custom-radio-${{ steps.meta.outputs.tag }}-linux-<distro>.tar.gz -C ~/.local/share/PengVIn/mods/
+            ```
+            Then enable **Custom Radio** in the PengVIn Launcher **Mods** tab and start GTA VI.
+
+            > Make sure `ffmpeg` and `curl` are installed if you use YouTube / YouTube Music / SoundCloud sources.
+          files: |
+            release-assets/*.tar.gz
+            release-assets/SHA256SUMS.txt

@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build & Test (${{ matrix.label }})
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: ubuntu24
+            label: Ubuntu 24.04
+            image: ubuntu:24.04
+          - id: fedora
+            label: Fedora
+            image: fedora:latest
+          - id: archlinux
+            label: Arch Linux
+            image: archlinux:latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies (Ubuntu 24.04)
+        if: matrix.id == 'ubuntu24'
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential pkg-config curl ca-certificates tar gzip \
+            libdbus-1-dev libpipewire-0.3-dev libcurl4-openssl-dev libssl-dev \
+            libavformat-dev libavcodec-dev libavutil-dev libswresample-dev \
+            libgdk-pixbuf-2.0-dev libtag1-dev
+
+      - name: Install dependencies (Fedora)
+        if: matrix.id == 'fedora'
+        run: |
+          dnf install -y \
+            gcc gcc-c++ pkgconf-pkg-config curl ca-certificates tar gzip \
+            dbus-devel pipewire-devel libcurl-devel openssl-devel \
+            libavformat-free-devel libavcodec-free-devel libavutil-free-devel libswresample-free-devel \
+            gdk-pixbuf2-devel taglib-devel
+
+      - name: Install dependencies (Arch Linux)
+        if: matrix.id == 'archlinux'
+        run: |
+          pacman -Sy --noconfirm archlinux-keyring || true
+          pacman -Syu --noconfirm --needed \
+            base-devel pkgconf curl ca-certificates tar gzip \
+            dbus pipewire openssl ffmpeg gdk-pixbuf2 taglib
+
+      - name: Install Rust stable
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Show toolchain versions
+        run: |
+          rustc --version
+          cargo --version
+          g++ --version | head -n 1
+
+      - name: Run unit tests
+        run: cargo test --lib
+
+      - name: Build release shared library
+        run: cargo build --release
+
+      - name: Inspect linked shared libraries
+        run: |
+          ls -lh target/release/libcustom_radio.so
+          readelf -d target/release/libcustom_radio.so | grep NEEDED || true

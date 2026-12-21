@@ -19,7 +19,15 @@ This is a native Linux PengVIn port of [GTA6 Custom Radio](https://github.com/ku
 ## Install
 
 - With the PengVIn community launcher, install **Custom Radio** from the Mods catalog and enable it in the Launcher **Mods** tab.
-- For a manual install, copy `mod.toml`, `libcustom_radio.so` and `LICENSE` into `~/.local/share/PengVIn/mods/custom-radio/`, then enable **Custom Radio** in the Launcher **Mods** tab and start the game.
+- From **GitHub Releases**, download the archive matching your distro (`ubuntu24`, `fedora`, or `arch`), extract it into `~/.local/share/PengVIn/mods/`:
+
+  ```sh
+  mkdir -p ~/.local/share/PengVIn/mods
+  tar -xzf custom-radio-<version>-linux-<distro>.tar.gz -C ~/.local/share/PengVIn/mods/
+  ```
+
+  then enable **Custom Radio** in the Launcher **Mods** tab and start the game.
+- To build manually from source, run `cargo build --release`, copy `mod.toml`, `target/release/libcustom_radio.so`, `LICENSE`, `README.md`, and `CREDITS.md` into `~/.local/share/PengVIn/mods/custom-radio/`, then enable **Custom Radio** in the Launcher **Mods** tab.
 - The repository `mod.toml` ships with `abi = "1.4"`, `enabled = false` for packaging; the launcher or the user enables it locally. Keep `network = true` — YouTube / YouTube Music / SoundCloud / Plex / Subsonic need PengVIn's host program helper because the game runs inside a network-isolated namespace.
 - All player data lives in the persistent mod data folder `mods/.pengvin/data/custom-radio/`: `music/`, `youtube.txt`, `radio.ini`, `config.ini`, `state.ini`, `plex.txt`, `subsonic.ini`, `tools/`, `cache/`, `artwork-cache/`. The launcher may replace or delete `mods/custom-radio/` on update/removal, so songs and links are deliberately kept out of the mod folder. On first run after upgrading from an older build, `music/` and `youtube.txt` beside `libcustom_radio.so` are moved into the data folder automatically.
 

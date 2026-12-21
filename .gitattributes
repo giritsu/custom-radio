@@ -1,3 +1,4 @@
 # Development-only files that must not travel into community source archives.
+.github export-ignore
 .gitattributes export-ignore
 .gitignore export-ignore
