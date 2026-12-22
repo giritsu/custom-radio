@@ -35,7 +35,7 @@ use std::{
     sync::Mutex,
 };
 
-const MOD_INFO: &[u8] = br#"{"name":"Custom Radio","author":"kunaiss & giritsu","version":"1.9.3","description":"GTA VI Custom Radio Station, ported natively to PengVIn: local music, custom covers, shuffle/repeat, in-car/world radio. F2 opens the full native Settings screen. Uses ffmpeg for local music decoding."}"#;
+const MOD_INFO: &[u8] = br#"{"name":"Custom Radio","author":"kunaiss & giritsu","version":"1.9.4","description":"GTA VI Custom Radio Station, ported natively to PengVIn: local music, custom covers, shuffle/repeat, in-car/world radio. F2 opens the full native Settings screen. Uses ffmpeg for local music decoding."}"#;
 #[used]
 #[unsafe(link_section = ".pengvin.mod")]
 static MOD_METADATA: [u8; MOD_INFO.len()] = {
