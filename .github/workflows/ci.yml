@@ -43,7 +43,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             build-essential pkg-config curl ca-certificates tar gzip \
-            libdbus-1-dev libpipewire-0.3-dev libcurl4-openssl-dev libssl-dev \
+            libdbus-1-dev libpipewire-0.3-dev libcurl4-openssl-dev \
             libavformat-dev libavcodec-dev libavutil-dev libswresample-dev \
             libgdk-pixbuf-2.0-dev libtag1-dev
 
@@ -52,7 +52,7 @@ jobs:
         run: |
           dnf install -y \
             gcc gcc-c++ pkgconf-pkg-config curl ca-certificates tar gzip \
-            dbus-devel pipewire-devel libcurl-devel openssl-devel \
+            dbus-devel pipewire-devel libcurl-devel \
             libavformat-free-devel libavcodec-free-devel libavutil-free-devel libswresample-free-devel \
             gdk-pixbuf2-devel taglib-devel
 
@@ -62,7 +62,7 @@ jobs:
           pacman -Sy --noconfirm archlinux-keyring || true
           pacman -Syu --noconfirm --needed \
             base-devel pkgconf curl ca-certificates tar gzip \
-            dbus pipewire openssl ffmpeg gdk-pixbuf2 taglib
+            dbus pipewire ffmpeg gdk-pixbuf2 taglib
 
       - name: Install Rust stable
         run: |
@@ -78,8 +78,7 @@ jobs:
       - name: Run unit tests
         run: cargo test --lib
 
-      - name: Verify minimal-deps fallback build (Ubuntu 24.04)
-        if: matrix.id == 'ubuntu24'
+      - name: Verify minimal-deps portable build
         env:
           CUSTOM_RADIO_NO_FFMPEG: "1"
           CUSTOM_RADIO_NO_GDK_PIXBUF: "1"
@@ -87,7 +86,7 @@ jobs:
         run: |
           cargo build --profile quick
           cargo test --lib
-          ! readelf -d target/quick/libcustom_radio.so | grep -E 'libav|libswresample|libgdk_pixbuf|libtag'
+          ! readelf -d target/quick/libcustom_radio.so | grep -E 'libav|libswresample|libgdk_pixbuf|libtag|libcrypto'
 
       - name: Build release shared library
         run: cargo build --release

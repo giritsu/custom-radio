@@ -196,12 +196,14 @@ bool spawn_capture(const Args& args, pid_t& pid, int& output)
     return true;
 }
 
-bool run_host(const Args& args, std::string& out, unsigned timeout_ms, int* code)
+bool run_host(const Args& args, std::string& out, unsigned timeout_ms, int* code, std::string* err_out = nullptr)
 {
     out.clear();
+    if (err_out) err_out->clear();
     platform::StartedProgram process;
     const int error = platform::start_host_program(args, -1, 0, true, process);
     if (error != 0) {
+        if (err_out) *err_out = "host helper error " + std::to_string(error);
         if (code) *code = 1;
         return false;
     }
@@ -226,6 +228,10 @@ bool run_host(const Args& args, std::string& out, unsigned timeout_ms, int* code
                     const ssize_t got = read(fds[which].fd, buffer, sizeof buffer);
                     if (got > 0) {
                         if (which == 0) out.append(buffer, static_cast<size_t>(got));
+                        else if (err_out && err_out->size() < 4096) {
+                            const size_t room = 4096 - err_out->size();
+                            err_out->append(buffer, std::min(room, static_cast<size_t>(got)));
+                        }
                         continue;
                     }
                     if (got == 0) open = false;
@@ -241,19 +247,22 @@ bool run_host(const Args& args, std::string& out, unsigned timeout_ms, int* code
             break;
         }
     }
-    if (cancelled && process.pid > 0) kill(static_cast<pid_t>(process.pid), SIGTERM);
+    // Closing the helper pipes ends the hosted process; never signal its bare PID
+    // because PengVIn's helper reaps it and the PID may already be recycled.
     const bool finished = !cancelled && !out_open && !err_open;
     platform::close_started(process);
+    if (cancelled && err_out && err_out->empty()) *err_out = "timed out";
     if (code) *code = finished ? 0 : 1;
     return finished;
 }
 
-bool run(const Args& args, std::string& out, unsigned timeout_ms, int* code = nullptr)
+bool run(const Args& args, std::string& out, unsigned timeout_ms, int* code = nullptr, std::string* err_out = nullptr)
 {
     out.clear();
+    if (err_out) err_out->clear();
     if (platform::host_programs_available() && !args.empty() &&
         args.front() == tool_path("yt-dlp").string())
-        return run_host(args, out, timeout_ms, code);
+        return run_host(args, out, timeout_ms, code, err_out);
     pid_t pid;
     int fd;
     if (!spawn_capture(args, pid, fd)) return false;
@@ -377,9 +386,18 @@ bool fetch_from_zip(const std::wstring& url, const std::wstring& name, const cha
     fs::remove_all(tmp, ec);
     fs::create_directories(tmp, ec);
     const std::string unzip = on_path("unzip");
+    const std::string bsdtar = unzip.empty() ? on_path("bsdtar") : std::string();
+    const std::string python3 = (unzip.empty() && bsdtar.empty()) ? on_path("python3") : std::string();
     std::string out;
     int code = 1;
-    const bool unpacked = !unzip.empty() && run({unzip, "-q", "-o", zip.string(), "-d", tmp.string()}, out, 600000, &code) && code == 0;
+    bool unpacked = false;
+    if (!unzip.empty()) {
+        unpacked = run({unzip, "-q", "-o", zip.string(), "-d", tmp.string()}, out, 600000, &code) && code == 0;
+    } else if (!bsdtar.empty()) {
+        unpacked = run({bsdtar, "-xf", zip.string(), "-C", tmp.string()}, out, 600000, &code) && code == 0;
+    } else if (!python3.empty()) {
+        unpacked = run({python3, "-m", "zipfile", "-e", zip.string(), tmp.string()}, out, 600000, &code) && code == 0;
+    }
     fs::path found;
     const fs::path destination = platform::path(g_tools) / platform::narrow(name);
     bool ok = unpacked && find_file(tmp, name, found);
@@ -430,11 +448,48 @@ bool ensure_tools()
         ok = false;
     }
     if (ok && had_ytdlp && g_cfg.auto_update) {
-        std::string out;
-        run({ytdlp.string(), "-U"}, out, 120000);
-        if (out.find("Updated yt-dlp") != std::string::npos) L("youtube: yt-dlp updated");
+        // Check for yt-dlp updates at most once per 24 hours with a bounded timeout
+        // so normal startups never stall reading playlists.
+        std::error_code ec;
+        const auto mtime = fs::last_write_time(ytdlp, ec);
+        const bool stale = ec || (fs::file_time_type::clock::now() - mtime) > std::chrono::hours(24);
+        if (stale) {
+            std::string out;
+            run({ytdlp.string(), "-U"}, out, 30000);
+            if (out.find("Updated yt-dlp") != std::string::npos) L("youtube: yt-dlp updated");
+            fs::last_write_time(ytdlp, fs::file_time_type::clock::now(), ec);
+        }
     }
     return ok;
+}
+
+std::string query_param(const std::string& url, const std::string& key)
+{
+    const size_t q = url.find('?');
+    if (q == std::string::npos) return {};
+    const size_t frag = url.find('#', q);
+    const std::string tail = url.substr(q + 1, frag == std::string::npos ? std::string::npos : frag - q - 1);
+    const std::string prefix = key + "=";
+    for (size_t i = 0; i < tail.size();) {
+        const size_t amp = tail.find('&', i);
+        const std::string part = tail.substr(i, amp == std::string::npos ? std::string::npos : amp - i);
+        if (part.rfind(prefix, 0) == 0) return part.substr(prefix.size());
+        if (amp == std::string::npos) break;
+        i = amp + 1;
+    }
+    return {};
+}
+
+std::string trim_last_line(const std::string& text)
+{
+    size_t end = text.size();
+    while (end > 0 && (text[end - 1] == '\n' || text[end - 1] == '\r' || text[end - 1] == ' ')) --end;
+    if (end == 0) return {};
+    const size_t start = text.rfind('\n', end - 1);
+    std::string line = text.substr(start == std::string::npos ? 0 : start + 1,
+                                   start == std::string::npos ? end : end - start - 1);
+    if (line.size() > 180) line.resize(180);
+    return line;
 }
 
 bool all_digits(const std::string& s) { return !s.empty() && s.find_first_not_of("0123456789") == std::string::npos; }
@@ -482,13 +537,35 @@ YtTrack track_from(const Json& j)
 std::vector<YtTrack> list(const std::string& url, std::string* name = nullptr, bool full = false)
 {
     std::vector<YtTrack> out;
-    std::string text;
+    std::string text, err;
     int code = 1;
-    Args args{full ? "-i" : "--flat-playlist", "-J", "--", url};
-    run(ytdlp_args(args), text, full ? 900000 : 180000, &code);
+    const std::string list_id = query_param(url, "list");
+    const bool is_playlist = !list_id.empty() || url.find("/playlist") != std::string::npos ||
+                             url.find("/sets/") != std::string::npos;
+    // YouTube Mixes (list=RD...) are infinite paginated feeds: without --playlist-end
+    // yt-dlp loops until the process timeout and produces 0 bytes. Cap Mixes to 100
+    // tracks and regular playlists to 500 tracks so link checks finish in seconds.
+    const bool is_mix = list_id.rfind("RD", 0) == 0;
+    Args args{full ? "-i" : "--flat-playlist"};
+    if (is_playlist) {
+        args.push_back("--yes-playlist");
+        if (!full) {
+            args.push_back("--playlist-end");
+            args.push_back(is_mix ? "100" : "500");
+        }
+    }
+    args.insert(args.end(), {"-J", "--", url});
+    run(ytdlp_args(args), text, full ? 900000 : 90000, &code, &err);
     Json root;
     JsonParser parser{text.data(), text.data() + text.size()};
-    if (text.empty() || code != 0 || !parser.value(root) || root.kind != Json::Obj) return out;
+    if (text.empty() || code != 0 || !parser.value(root) || root.kind != Json::Obj) {
+        const std::string detail = trim_last_line(err);
+        if (!detail.empty())
+            L("youtube: failed to read %s (code %d: %s)", url.c_str(), code, detail.c_str());
+        else
+            L("youtube: failed to read %s (code %d, %zu bytes)", url.c_str(), code, text.size());
+        return out;
+    }
     if (name) *name = root.s("title");
     bool untitled = false;
     if (const Json* entries = root.get("entries"); entries && entries->kind == Json::Arr) {

@@ -17,21 +17,24 @@
 #include "json_lite.hpp"
 #include "platform/base.hpp"
 
-#include <openssl/evp.h>
-#include <openssl/rand.h>
-
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <sys/random.h>
 #include <system_error>
 #include <thread>
+#include <unistd.h>
 
 namespace fm {
 
@@ -114,12 +117,123 @@ std::string hex(const unsigned char* p, size_t n)
     return out;
 }
 
+// Self-contained RFC 1321 MD5 (Subsonic 1.13.0 auth tokens only), avoiding any
+// dynamic link dependency on OpenSSL SONAMEs (libcrypto.so.3 vs libcrypto.so.4).
 std::string md5(const std::string& s)
 {
-    unsigned char h[EVP_MAX_MD_SIZE];
-    unsigned int size = 0;
-    if (EVP_Digest(s.data(), s.size(), h, &size, EVP_md5(), nullptr) != 1 || size != 16) return {};
-    return hex(h, size);
+    static constexpr std::array<uint32_t, 64> kK = {
+        0xd76aa478u, 0xe8c7b756u, 0x242070dbu, 0xc1bdceeeu,
+        0xf57c0fafu, 0x4787c62au, 0xa8304613u, 0xfd469501u,
+        0x698098d8u, 0x8b44f7afu, 0xffff5bb1u, 0x895cd7beu,
+        0x6b901122u, 0xfd987193u, 0xa679438eu, 0x49b40821u,
+        0xf61e2562u, 0xc040b340u, 0x265e5a51u, 0xe9b6c7aau,
+        0xd62f105du, 0x02441453u, 0xd8a1e681u, 0xe7d3fbc8u,
+        0x21e1cde6u, 0xc33707d6u, 0xf4d50d87u, 0x455a14edu,
+        0xa9e3e905u, 0xfcefa3f8u, 0x676f02d9u, 0x8d2a4c8au,
+        0xfffa3942u, 0x8771f681u, 0x6d9d6122u, 0xfde5380cu,
+        0xa4beea44u, 0x4bdecfa9u, 0xf6bb4b60u, 0xbebfbc70u,
+        0x289b7ec6u, 0xeaa127fau, 0xd4ef3085u, 0x04881d05u,
+        0xd9d4d039u, 0xe6db99e5u, 0x1fa27cf8u, 0xc4ac5665u,
+        0xf4292244u, 0x432aff97u, 0xab9423a7u, 0xfc93a039u,
+        0x655b59c3u, 0x8f0ccc92u, 0xffeff47du, 0x85845dd1u,
+        0x6fa87e4fu, 0xfe2ce6e0u, 0xa3014314u, 0x4e0811a1u,
+        0xf7537e82u, 0xbd3af235u, 0x2ad7d2bbu, 0xeb86d391u,
+    };
+    static constexpr std::array<uint32_t, 64> kShift = {
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    };
+
+    const uint64_t bit_len = static_cast<uint64_t>(s.size()) * 8u;
+    std::vector<unsigned char> msg(s.begin(), s.end());
+    msg.push_back(0x80u);
+    while (msg.size() % 64u != 56u) msg.push_back(0u);
+    for (int i = 0; i < 8; ++i) msg.push_back(static_cast<unsigned char>((bit_len >> (8 * i)) & 0xffu));
+
+    uint32_t a0 = 0x67452301u;
+    uint32_t b0 = 0xefcdab89u;
+    uint32_t c0 = 0x98badcfeu;
+    uint32_t d0 = 0x10325476u;
+
+    for (size_t offset = 0; offset < msg.size(); offset += 64u) {
+        uint32_t w[16];
+        for (int i = 0; i < 16; ++i) {
+            const size_t p = offset + static_cast<size_t>(i) * 4u;
+            w[i] = static_cast<uint32_t>(msg[p]) |
+                   (static_cast<uint32_t>(msg[p + 1]) << 8u) |
+                   (static_cast<uint32_t>(msg[p + 2]) << 16u) |
+                   (static_cast<uint32_t>(msg[p + 3]) << 24u);
+        }
+        uint32_t a = a0, b = b0, c = c0, d = d0;
+        for (uint32_t i = 0; i < 64u; ++i) {
+            uint32_t f = 0, g = 0;
+            if (i < 16u) {
+                f = (b & c) | (~b & d);
+                g = i;
+            } else if (i < 32u) {
+                f = (d & b) | (~d & c);
+                g = (5u * i + 1u) & 15u;
+            } else if (i < 48u) {
+                f = b ^ c ^ d;
+                g = (3u * i + 5u) & 15u;
+            } else {
+                f = c ^ (b | ~d);
+                g = (7u * i) & 15u;
+            }
+            const uint32_t x = a + f + kK[i] + w[g];
+            const uint32_t rot = (x << kShift[i]) | (x >> (32u - kShift[i]));
+            a = d;
+            d = c;
+            c = b;
+            b += rot;
+        }
+        a0 += a;
+        b0 += b;
+        c0 += c;
+        d0 += d;
+    }
+
+    unsigned char digest[16];
+    const uint32_t out[4] = {a0, b0, c0, d0};
+    for (int i = 0; i < 4; ++i) {
+        digest[i * 4 + 0] = static_cast<unsigned char>(out[i] & 0xffu);
+        digest[i * 4 + 1] = static_cast<unsigned char>((out[i] >> 8u) & 0xffu);
+        digest[i * 4 + 2] = static_cast<unsigned char>((out[i] >> 16u) & 0xffu);
+        digest[i * 4 + 3] = static_cast<unsigned char>((out[i] >> 24u) & 0xffu);
+    }
+    return hex(digest, sizeof digest);
+}
+
+bool random_bytes(unsigned char* out, size_t n)
+{
+    size_t done = 0;
+    while (done < n) {
+        const ssize_t got = getrandom(out + done, n - done, 0);
+        if (got > 0) {
+            done += static_cast<size_t>(got);
+            continue;
+        }
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0 && errno == ENOSYS) break;
+        return false;
+    }
+    if (done == n) return true;
+    const int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    while (done < n) {
+        const ssize_t got = read(fd, out + done, n - done);
+        if (got > 0) {
+            done += static_cast<size_t>(got);
+            continue;
+        }
+        if (got < 0 && errno == EINTR) continue;
+        close(fd);
+        return false;
+    }
+    close(fd);
+    return true;
 }
 
 // The address as it is used and logged: with http:// or https://, and nothing but the host, port and path.
@@ -142,7 +256,7 @@ std::string clean_server(std::string s)
 std::string url_for(const std::string& method, const std::string& args)
 {
     unsigned char r[12];
-    if (RAND_bytes(r, sizeof r) != 1) return {};
+    if (!random_bytes(r, sizeof r)) return {};
     const std::string salt = hex(r, sizeof r), token = subsonic_token(g_cfg.password, salt);
     if (token.empty()) return {};
     return g_cfg.server + "/rest/" + method + ".view?u=" + url_encode(g_cfg.username) + "&t=" + token + "&s=" + salt +

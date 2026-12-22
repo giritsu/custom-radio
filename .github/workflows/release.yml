@@ -31,6 +31,13 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: ${{ matrix.image }}
+    env:
+      # Build prebuilt archives against core system libraries only so they load
+      # cleanly on immutable and minimal distros (Bazzite, SteamOS, Fedora, Ubuntu)
+      # without requiring optional taglib / libav* / gdk-pixbuf SONAMEs.
+      CUSTOM_RADIO_NO_FFMPEG: "1"
+      CUSTOM_RADIO_NO_GDK_PIXBUF: "1"
+      CUSTOM_RADIO_NO_TAGLIB: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -72,18 +79,14 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             build-essential pkg-config curl ca-certificates tar gzip \
-            libdbus-1-dev libpipewire-0.3-dev libcurl4-openssl-dev libssl-dev \
-            libavformat-dev libavcodec-dev libavutil-dev libswresample-dev \
-            libgdk-pixbuf-2.0-dev libtag1-dev
+            libdbus-1-dev libpipewire-0.3-dev libcurl4-openssl-dev
 
       - name: Install dependencies (Fedora)
         if: matrix.id == 'fedora'
         run: |
           dnf install -y \
             gcc gcc-c++ pkgconf-pkg-config curl ca-certificates tar gzip \
-            dbus-devel pipewire-devel libcurl-devel openssl-devel \
-            libavformat-free-devel libavcodec-free-devel libavutil-free-devel libswresample-free-devel \
-            gdk-pixbuf2-devel taglib-devel
+            dbus-devel pipewire-devel libcurl-devel
 
       - name: Install dependencies (Arch Linux)
         if: matrix.id == 'arch'
@@ -91,7 +94,7 @@ jobs:
           pacman -Sy --noconfirm archlinux-keyring || true
           pacman -Syu --noconfirm --needed \
             base-devel pkgconf curl ca-certificates tar gzip \
-            dbus pipewire openssl ffmpeg gdk-pixbuf2 taglib
+            dbus pipewire
 
       - name: Install Rust stable
         run: |
@@ -115,6 +118,8 @@ jobs:
           tar -czf "dist/${ARCHIVE}" -C stage custom-radio
           ls -lh "dist/${ARCHIVE}"
           readelf -d target/release/libcustom_radio.so | grep NEEDED || true
+          ! readelf -d target/release/libcustom_radio.so | grep -E 'libav|libswresample|libgdk_pixbuf|libtag|libcrypto'
+          readelf --version-info target/release/libcustom_radio.so | grep -oE 'GLIBC_[0-9.]+|GLIBCXX_[0-9.]+|CURL_[A-Z0-9_]+|OPENSSL_[0-9.]+' | sort -uV || true
 
       - name: Upload package artifact
         uses: actions/upload-artifact@v4
@@ -179,7 +184,7 @@ jobs:
             ```
             Then enable **Custom Radio** in the PengVIn Launcher **Mods** tab and start GTA VI.
 
-            > Make sure `ffmpeg` and `curl` are installed if you use YouTube / YouTube Music / SoundCloud sources.
+            > Prebuilt archives link only against core system libraries (`dbus`, `PipeWire`, `libcurl`) and use built-in decoders / cover parsing, so no extra packages like `taglib` or `ffmpeg-free` dev libraries are needed on immutable distros (Bazzite, SteamOS). Make sure `ffmpeg` and `curl` are installed if you use YouTube / YouTube Music / SoundCloud sources or M4A/AAC/WMA local files.
           files: |
             release-assets/*.tar.gz
             release-assets/SHA256SUMS.txt

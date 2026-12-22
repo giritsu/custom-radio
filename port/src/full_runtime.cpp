@@ -861,7 +861,10 @@ void Runtime::build_sources()
     std::vector<std::string> youtube_urls;
     for (auto station : startup_links) {
         std::string key = native::youtube_key(station.url);
-        if (!has_room()) break;
+        if (!has_room()) {
+            youtube_status.emplace(key, "No free slot");
+            continue;
+        }
         if (station.name.empty()) station.name = platform::widen("YouTube " + std::to_string(youtube_urls.size() + 1));
         yt_cache_init(data_root, g_cfg.yt_cache_mb);
         youtube_slots.push_back(static_cast<int>(stations.size()));
@@ -1020,13 +1023,21 @@ void Runtime::accept_lists()
         if (item.kind == List::youtube) {
             std::string key = item.key.empty() ? native::youtube_key(item.url) : item.key;
             youtube_ticket.erase(key);
-            youtube_status[key] = item.tracks.empty() ? "Failed" : "Ready";
-            if (item.slot < 0 && !item.url.empty() && !item.tracks.empty() && can_add()) {
-                fm::Station station;
-                station.name = platform::widen(item.name.empty() ? std::string("YouTube") : item.name);
-                station.url = item.url;
-                station.youtube = !menu::youtube_identity(item.url).empty();
-                item.slot = add_source(std::move(station), item.id);
+            if (item.tracks.empty()) {
+                youtube_status[key] = "Failed";
+            } else if (item.slot < 0 && !item.url.empty()) {
+                if (can_add()) {
+                    fm::Station station;
+                    station.name = platform::widen(item.name.empty() ? std::string("YouTube") : item.name);
+                    station.url = item.url;
+                    station.youtube = !menu::youtube_identity(item.url).empty();
+                    item.slot = add_source(std::move(station), item.id);
+                    youtube_status[key] = item.slot >= 0 ? "Ready" : "No free slot";
+                } else {
+                    youtube_status[key] = "No free slot";
+                }
+            } else {
+                youtube_status[key] = "Ready";
             }
         } else if (item.slot < 0 && !item.id.empty() && can_add()) {
             fm::Station station;
@@ -1497,7 +1508,9 @@ void Runtime::queue_youtube(const fm::Station& station, bool retry)
     }
     youtube_ticket[key] = ++next_ticket;
     youtube_status[key] = "Checking";
-    yt_add(station.url, [this, key, url = station.url](auto list, std::string name) {
+    const std::string alias = platform::narrow(station.name);
+    yt_add(station.url, [this, key, url = station.url, alias](auto list, std::string name) {
+        if (!alias.empty()) name = alias;
         std::lock_guard lock(pending_mutex);
         pending.push_back({List::youtube, -1, std::move(name), opaque_id("yt:", key), key, url, std::move(list)});
     }, retry);
@@ -1533,9 +1546,16 @@ void Runtime::reconcile_youtube()
         if (auto found = std::find(ids.begin(), ids.end(), id); found != ids.end()) {
             const int index = static_cast<int>(std::distance(ids.begin(), found));
             g_engine.set_station_off(index, false);
+            const auto tit = tracks.find(index);
+            if (tit != tracks.end() && !tit->second.empty()) {
+                youtube_status[key] = "Ready";
+            } else if (!youtube_ticket.count(key)) {
+                queue_youtube(station, true);
+            }
             continue;
         }
         if (can_add()) queue_youtube(station);
+        else youtube_status[key] = "No free slot";
     }
     youtube_txt_mtime = file_mtime(data / "youtube.txt");
 }

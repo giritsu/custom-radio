@@ -2,7 +2,6 @@ cmake_minimum_required(VERSION 3.20)
 project(native_provider_tests CXX)
 
 find_package(CURL REQUIRED)
-find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 
 add_library(native_providers STATIC
@@ -15,7 +14,7 @@ add_library(native_providers STATIC
 )
 target_compile_features(native_providers PUBLIC cxx_std_20)
 target_compile_options(native_providers PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(native_providers PUBLIC CURL::libcurl OpenSSL::Crypto Threads::Threads)
+target_link_libraries(native_providers PUBLIC CURL::libcurl Threads::Threads)
 
 add_executable(native_subsonic_tests subsonic_test.cpp)
 target_link_libraries(native_subsonic_tests PRIVATE native_providers)

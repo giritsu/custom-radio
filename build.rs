@@ -23,7 +23,7 @@ fn main() {
         .warnings(true);
 
     // Core libraries required for PengVIn host media, audio, and provider access.
-    let core_libs = ["dbus-1", "libpipewire-0.3", "libcurl", "libcrypto"];
+    let core_libs = ["dbus-1", "libpipewire-0.3", "libcurl"];
     let mut link_libs: Vec<&'static str> = Vec::new();
     let mut missing_core: Vec<(&'static str, String)> = Vec::new();
     for name in core_libs {
@@ -46,9 +46,9 @@ fn main() {
         panic!(
             "Custom Radio is missing required system development libraries: {}\n{}\n\n\
              Install the development packages for your distro and retry:\n\
-             - Ubuntu / Debian / Mint: sudo apt install build-essential pkg-config libdbus-1-dev libpipewire-0.3-dev libcurl4-openssl-dev libssl-dev\n\
-             - Fedora / Nobara:        sudo dnf install gcc-c++ pkgconf-pkg-config dbus-devel pipewire-devel libcurl-devel openssl-devel\n\
-             - Arch / CachyOS:         sudo pacman -S base-devel pkgconf dbus pipewire curl openssl\n",
+             - Ubuntu / Debian / Mint: sudo apt install build-essential pkg-config libdbus-1-dev libpipewire-0.3-dev libcurl4-openssl-dev\n\
+             - Fedora / Nobara:        sudo dnf install gcc-c++ pkgconf-pkg-config dbus-devel pipewire-devel libcurl-devel\n\
+             - Arch / CachyOS:         sudo pacman -S base-devel pkgconf dbus pipewire curl\n",
             names.join(", "),
             details.join("\n"),
         );
