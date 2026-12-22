@@ -112,6 +112,11 @@ unsafe extern "C" fn on_shutdown(_user: usize) {
     crate::shutdown();
 }
 
+fn host_supports_v1_4(abi_version: u32, host_size: usize) -> bool {
+    let min_host_size = offset_of!(HostApi, programs) + size_of::<ProgramsApi>();
+    abi_version == ABI_VERSION && host_size >= min_host_size
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pengvin_mod_entry(
     host: *const HostApi,
@@ -120,22 +125,60 @@ pub unsafe extern "C" fn pengvin_mod_entry(
     if host.is_null() || callbacks.is_null() {
         return false;
     }
-    // Validate ABI version and struct sizes via raw pointers before forming
-    // references over the full HostApi / ModCallbacks structs.
-    let abi_version = unsafe { std::ptr::addr_of!((*host).abi_version).read() };
-    let host_size = unsafe { std::ptr::addr_of!((*host).size).read() } as usize;
-    let callbacks_size = unsafe { std::ptr::addr_of!((*callbacks).size).read() } as usize;
-    let programs_offset = offset_of!(HostApi, programs);
-    let min_host_size = (programs_offset + size_of::<ProgramsApi>()).max(size_of::<HostApi>());
-    if abi_version != ABI_VERSION
-        || host_size < min_host_size
-        || callbacks_size < size_of::<ModCallbacks>()
-    {
+    // Validate ABI version and struct sizes via raw pointers before reading
+    // fields. Check only up to `programs` (ABI v1.4) so building against a
+    // newer SDK (e.g. ABI v1.6 in pengvin-community-mods) still loads cleanly
+    // on ABI v1.4/v1.5 hosts without reading past `host_size`.
+    let abi_version = unsafe { (&raw const (*host).abi_version).read() };
+    let host_size = unsafe { (&raw const (*host).size).read() } as usize;
+    let callbacks_size = unsafe { (&raw const (*callbacks).size).read() } as usize;
+    if !host_supports_v1_4(abi_version, host_size) || callbacks_size < size_of::<ModCallbacks>() {
         return false;
     }
-    let api = unsafe { &*host };
 
-    let Some(data_dir) = (unsafe { api.data_dir.text(65_536) }) else {
+    // Read only ABI <= v1.4 fields via raw pointers (never form `&HostApi`,
+    // which would cover v1.5+/v1.6+ tail fields absent on a v1.4 host).
+    let (
+        title_base,
+        title_image_size,
+        title_timestamp,
+        data_dir_utf8,
+        host_ctx,
+        log_fn,
+        toast_fn,
+        actions_api,
+        config_api,
+        natives_api,
+        memory_api,
+        hooks_api,
+        input_api,
+        audio_api,
+        actions_ext_api,
+        input_ext_api,
+        programs_api,
+    ) = unsafe {
+        (
+            (&raw const (*host).title_base).read(),
+            (&raw const (*host).title_image_size).read(),
+            (&raw const (*host).title_timestamp).read(),
+            (&raw const (*host).data_dir).read(),
+            (&raw const (*host).ctx).read(),
+            (&raw const (*host).log).read(),
+            (&raw const (*host).toast).read(),
+            (&raw const (*host).actions).read(),
+            (&raw const (*host).config).read(),
+            (&raw const (*host).natives).read(),
+            (&raw const (*host).memory).read(),
+            (&raw const (*host).hooks).read(),
+            (&raw const (*host).input).read(),
+            (&raw const (*host).audio).read(),
+            (&raw const (*host).actions_ext).read(),
+            (&raw const (*host).input_ext).read(),
+            (&raw const (*host).programs).read(),
+        )
+    };
+
+    let Some(data_dir) = (unsafe { data_dir_utf8.text(65_536) }) else {
         return false;
     };
     let Ok(data_cstring) = CString::new(data_dir) else {
@@ -147,12 +190,14 @@ pub unsafe extern "C" fn pengvin_mod_entry(
         .unwrap_or(false);
     set_logging(initial_logging);
 
-    if (api.programs.run as usize) != 0 {
-        unsafe { crate::youtube_set_host_programs(api.programs.ctx, api.programs.run as usize) };
+    if (programs_api.run as usize) != 0 {
+        unsafe {
+            crate::youtube_set_host_programs(programs_api.ctx, programs_api.run as usize)
+        };
         if logging_enabled() {
             unsafe {
-                (api.log)(
-                    api.ctx,
+                (log_fn)(
+                    host_ctx,
                     LogLevel::Info as u8,
                     Utf8::new("Custom Radio: host program helper connected"),
                 );
@@ -163,8 +208,8 @@ pub unsafe extern "C" fn pengvin_mod_entry(
     // Register a button inside Pause -> Settings -> PengVIn -> Mods -> Custom Radio
     // and a rebindable Hotkeys entry (default F2) to open/close the Settings overlay.
     let _ = unsafe {
-        (api.config.register_button)(
-            api.config.ctx,
+        (config_api.register_button)(
+            config_api.ctx,
             Utf8::new("open_settings"),
             Utf8::new("Open Custom Radio Settings"),
             Utf8::new("Opens the full Custom Radio settings, sources, queue, and audio screen."),
@@ -183,27 +228,27 @@ pub unsafe extern "C" fn pengvin_mod_entry(
         callback: Some(on_settings_action),
         user: 0,
     };
-    let action_id = unsafe { (api.actions.register)(api.actions.ctx, &action_desc) };
+    let action_id = unsafe { (actions_api.register)(actions_api.ctx, &action_desc) };
     OPEN_SETTINGS_ACTION.store(action_id, Ordering::Relaxed);
 
     let services = Services {
         host: HostInfo {
-            base: api.title_base,
-            image_size: api.title_image_size,
-            timestamp: api.title_timestamp,
-            ctx: api.ctx,
-            log_fn: api.log,
-            toast_fn: api.toast,
+            base: title_base,
+            image_size: title_image_size,
+            timestamp: title_timestamp,
+            ctx: host_ctx,
+            log_fn,
+            toast_fn,
         },
-        memory: api.memory,
-        natives: api.natives,
-        input: api.input,
-        input_ext: api.input_ext,
-        audio: api.audio,
-        actions_ext: api.actions_ext,
+        memory: memory_api,
+        natives: natives_api,
+        input: input_api,
+        input_ext: input_ext_api,
+        audio: audio_api,
+        actions_ext: actions_ext_api,
         data: data_cstring,
     };
-    let hooks = Hooks::new(api.hooks);
+    let hooks = Hooks::new(hooks_api);
     if !crate::initialize(services, &hooks) {
         return false;
     }
@@ -282,5 +327,15 @@ mod tests {
 
         s.set_want_text(true);
         assert_eq!(SEEN_WANT_CTX.load(Ordering::Relaxed), INPUT_EXT_CTX);
+    }
+
+    #[test]
+    fn host_abi_check_accepts_v1_4_hosts_even_when_compiled_with_newer_sdk() {
+        let v1_4_size = offset_of!(HostApi, programs) + size_of::<ProgramsApi>();
+        assert!(host_supports_v1_4(ABI_VERSION, v1_4_size));
+        assert!(host_supports_v1_4(ABI_VERSION, size_of::<HostApi>()));
+        assert!(!host_supports_v1_4(ABI_VERSION, v1_4_size - 1));
+        assert!(!host_supports_v1_4(ABI_VERSION + 1, size_of::<HostApi>()));
+        assert!(!host_supports_v1_4(0, size_of::<HostApi>()));
     }
 }
