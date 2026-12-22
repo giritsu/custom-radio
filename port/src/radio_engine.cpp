@@ -108,14 +108,20 @@ struct Mp3File : Source {
     size_t read(int16_t* o, size_t f) override { return ok ? (size_t)drmp3_read_pcm_frames_s16(&mp3, f, o) : 0; }
     std::vector<drmp3_seek_point> points;
     uint64_t len = 0;
+    bool len_known = false;
     bool indexed = false;
-    void index()
+    void ensure_length()
     {
-        // Built on first seek: lets later jumps go straight to the right spot instead of decoding from the start.
+        if (len_known || !ok) return;
+        len_known = true;
+        len = drmp3_get_pcm_frame_count(&mp3);
+    }
+    void build_seek_table()
+    {
+        // Built lazily on first seek so normal track opens do not scan large MP3s twice.
         if (indexed || !ok) return;
         indexed = true;
         const drmp3_uint64 cur = mp3.currentPCMFrame;
-        len = drmp3_get_pcm_frame_count(&mp3);
         points.resize(1024);
         drmp3_uint32 n = (drmp3_uint32)points.size();
         if (drmp3_calculate_seek_points(&mp3, &n, points.data())) {
@@ -124,8 +130,13 @@ struct Mp3File : Source {
         }
         drmp3_seek_to_pcm_frame(&mp3, cur);
     }
-    bool seek(uint64_t f) override { index(); return ok && drmp3_seek_to_pcm_frame(&mp3, f); }
-    uint64_t length() override { index(); return len; }
+    bool seek(uint64_t f) override
+    {
+        ensure_length();
+        build_seek_table();
+        return ok && drmp3_seek_to_pcm_frame(&mp3, f);
+    }
+    uint64_t length() override { ensure_length(); return len; }
 };
 
 struct FlacFile : Source {

@@ -1668,6 +1668,27 @@ extern "C" size_t full_runtime_artwork(void* pointer, uint64_t revision, unsigne
     if (amount) std::memcpy(bytes, payload->data(), amount);
     return amount;
 }
+extern "C" size_t full_runtime_artwork_rgba(void* pointer, uint64_t revision, unsigned char* bytes,
+                                            size_t capacity, uint32_t* width, uint32_t* height)
+{
+    if (width) *width = 0;
+    if (height) *height = 0;
+    if (!pointer || revision == 0) return 0;
+    auto* runtime = static_cast<Runtime*>(pointer);
+    std::lock_guard lock(runtime->info_mutex);
+    if (!runtime->cover || revision != runtime->info.artwork_revision) return 0;
+    const auto& cover = *runtime->cover;
+    if (cover.w <= 0 || cover.h <= 0) return 0;
+    const size_t expected = static_cast<size_t>(cover.w) * static_cast<size_t>(cover.h) * 4u;
+    if (cover.rgba.size() != expected || expected > 4 * 1024 * 1024) return 0;
+    if (width) *width = static_cast<uint32_t>(cover.w);
+    if (height) *height = static_cast<uint32_t>(cover.h);
+    if (!bytes && capacity == 0) return expected;
+    if (!bytes) return 0;
+    const size_t amount = std::min(capacity, expected);
+    if (amount) std::memcpy(bytes, cover.rgba.data(), amount);
+    return amount;
+}
 extern "C" const char* full_runtime_station_name(void* pointer)
 {
     if (!pointer) return "Custom";

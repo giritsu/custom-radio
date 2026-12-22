@@ -30,6 +30,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sys/resource.h>
 
 #include "platform/base.hpp"
 
@@ -50,29 +51,6 @@ uint64_t hash_bytes(const uint8_t* data, size_t size)
 }
 
 #if CUSTOM_RADIO_HAVE_GDK_PIXBUF
-std::vector<uint8_t> encode_pixbuf(GdkPixbuf* pixbuf, bool has_alpha)
-{
-    std::vector<uint8_t> out;
-    if (!pixbuf) return out;
-    gchar* buf = nullptr;
-    gsize len = 0;
-    GError* err = nullptr;
-    gboolean ok = FALSE;
-    if (!has_alpha) {
-        ok = gdk_pixbuf_save_to_buffer(pixbuf, &buf, &len, "jpeg", &err, "quality", "88", nullptr);
-        if (!ok && err) { g_error_free(err); err = nullptr; }
-    }
-    if (!ok) {
-        ok = gdk_pixbuf_save_to_buffer(pixbuf, &buf, &len, "png", &err, "compression", "1", nullptr);
-        if (err) { g_error_free(err); err = nullptr; }
-    }
-    if (ok && buf && len > 0 && len <= 4 * 1024 * 1024) {
-        out.assign(reinterpret_cast<const uint8_t*>(buf), reinterpret_cast<const uint8_t*>(buf) + len);
-    }
-    if (buf) g_free(buf);
-    return out;
-}
-
 bool decode_memory(const uint8_t* data, size_t size, std::shared_ptr<const CoverImage>& out)
 {
     out.reset();
@@ -90,17 +68,29 @@ bool decode_memory(const uint8_t* data, size_t size, std::shared_ptr<const Cover
     if (!source) return false;
 
     const int width = gdk_pixbuf_get_width(source), height = gdk_pixbuf_get_height(source);
-    double scale = 1.0;
-    if (std::max(width, height) > kMaxSide) scale = static_cast<double>(kMaxSide) / std::max(width, height);
-    const int out_width = std::max(1, static_cast<int>(width * scale + 0.5));
-    const int out_height = std::max(1, static_cast<int>(height * scale + 0.5));
-    GdkPixbuf* scaled = (out_width == width && out_height == height) ? gdk_pixbuf_copy(source)
-        : gdk_pixbuf_scale_simple(source, out_width, out_height, GDK_INTERP_BILINEAR);
+    if (width <= 0 || height <= 0) {
+        g_object_unref(source);
+        return false;
+    }
+    // Center-crop to a square and scale to fixed kMaxSide x kMaxSide so PengVIn's
+    // streaming RGBA8 canvas is allocated once and updated in-place without texture churn.
+    const int side = std::min(width, height);
+    const int crop_x = (width - side) / 2;
+    const int crop_y = (height - side) / 2;
+    GdkPixbuf* cropped = (width == height)
+        ? source
+        : gdk_pixbuf_new_subpixbuf(source, crop_x, crop_y, side, side);
+    if (!cropped) {
+        g_object_unref(source);
+        return false;
+    }
+    GdkPixbuf* scaled = (side == kMaxSide)
+        ? gdk_pixbuf_copy(cropped)
+        : gdk_pixbuf_scale_simple(cropped, kMaxSide, kMaxSide, GDK_INTERP_BILINEAR);
+    if (cropped != source) g_object_unref(cropped);
     g_object_unref(source);
     if (!scaled) return false;
-    const bool had_alpha = gdk_pixbuf_get_has_alpha(scaled) != FALSE;
-    std::vector<uint8_t> encoded = encode_pixbuf(scaled, had_alpha);
-    if (!had_alpha) {
+    if (gdk_pixbuf_get_has_alpha(scaled) == FALSE) {
         GdkPixbuf* rgba = gdk_pixbuf_add_alpha(scaled, false, 0, 0, 0);
         g_object_unref(scaled);
         scaled = rgba;
@@ -110,21 +100,16 @@ bool decode_memory(const uint8_t* data, size_t size, std::shared_ptr<const Cover
         return false;
     }
     auto image = std::make_shared<CoverImage>();
-    image->w = out_width;
-    image->h = out_height;
-    image->rgba.resize(static_cast<size_t>(out_width) * out_height * 4);
+    image->w = kMaxSide;
+    image->h = kMaxSide;
+    image->rgba.resize(static_cast<size_t>(kMaxSide) * kMaxSide * 4);
     const uint8_t* pixels = gdk_pixbuf_read_pixels(scaled);
     const int stride = gdk_pixbuf_get_rowstride(scaled);
-    for (int y = 0; y < out_height; ++y)
-        std::copy_n(pixels + static_cast<size_t>(y) * stride, static_cast<size_t>(out_width) * 4,
-                    image->rgba.data() + static_cast<size_t>(y) * out_width * 4);
+    for (int y = 0; y < kMaxSide; ++y)
+        std::copy_n(pixels + static_cast<size_t>(y) * stride, static_cast<size_t>(kMaxSide) * 4,
+                    image->rgba.data() + static_cast<size_t>(y) * kMaxSide * 4);
     g_object_unref(scaled);
-    if (!encoded.empty()) {
-        image->content_hash = hash_bytes(encoded.data(), encoded.size());
-        image->encoded = std::move(encoded);
-    } else {
-        image->content_hash = hash_bytes(image->rgba.data(), image->rgba.size());
-    }
+    image->content_hash = hash_bytes(image->rgba.data(), image->rgba.size());
     out = std::move(image);
     return true;
 }
@@ -389,6 +374,8 @@ bool CoverArt::load(const Request& request, std::shared_ptr<const CoverImage>& o
 
 void CoverArt::worker()
 {
+    // Lower scheduling priority so cover decoding never preempts game/render threads.
+    setpriority(PRIO_PROCESS, 0, 19);
     for (;;) {
         Request request;
         {
@@ -400,16 +387,17 @@ void CoverArt::worker()
             in_flight_ = true;
         }
         std::shared_ptr<const CoverImage> image;
-        bool ok = false;
         const std::string cache_key = (!request.art && !request.file.empty())
             ? platform::narrow(request.file) : request.key;
+        bool cache_hit = false;
         if (auto it = mem_.find(cache_key); it != mem_.end()) {
             image = it->second;
-            ok = image != nullptr;
+            cache_hit = true;
         } else {
-            ok = load(request, image);
+            const bool ok = load(request, image);
             if (log_) {
-                if (ok && image) log_("cover: %dx%d (%zu bytes) for %s", image->w, image->h, image->encoded.size(),
+                if (ok && image) log_("cover: %dx%d (%zu RGBA, %zu encoded) for %s", image->w, image->h,
+                                      image->rgba.size(), image->encoded.size(),
                                       request.what.empty() ? request.key.c_str() : request.what.c_str());
                 else log_("cover: no picture for %s", request.what.empty() ? request.key.c_str() : request.what.c_str());
             }
@@ -421,9 +409,9 @@ void CoverArt::worker()
                 image_ = image;
                 done_key_ = request.key;
             }
-            if (ok && image) {
-                if (mem_.size() >= 16) mem_.clear();
-                mem_[cache_key] = image;
+            if (!cache_hit && !cache_key.empty()) {
+                if (mem_.size() >= 64) mem_.clear();
+                mem_[cache_key] = image; // cache both hits and misses for local files
             }
         }
     }

@@ -79,6 +79,7 @@ int32_t full_runtime_command(void*, uint32_t);
 int32_t full_runtime_info(void*, sr_info*);
 int32_t full_runtime_playback(void*, PlaybackInfo*);
 size_t full_runtime_artwork(void*, uint64_t revision, unsigned char*, size_t);
+size_t full_runtime_artwork_rgba(void*, uint64_t revision, unsigned char*, size_t, uint32_t* width, uint32_t* height);
 const char* full_runtime_station_name(void*);
 void full_runtime_input(void*, const InputPacket&, uint32_t flags);
 MenuHeader full_runtime_menu_header(void*);

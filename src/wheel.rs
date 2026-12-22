@@ -3,7 +3,9 @@
 // sprite's measured rectangle, clipped to the title's scrolling viewport.
 use crate::{
     LIFETIME, Services,
-    backend::{Info, PAUSED, WHEEL, now, radio_on, spotify_radio_artwork},
+    backend::{
+        Info, PAUSED, WHEEL, now, radio_on, spotify_radio_artwork, spotify_radio_artwork_rgba,
+    },
     title::HOOK_GATE,
 };
 use pengvin_mod::overlay::Overlay;
@@ -484,6 +486,13 @@ pub fn tile_visible(s: &Services) -> bool {
 struct Art {
     revision: u64,
     bytes: Vec<u8>,
+    rgba: Vec<u8>,
+    rgba_w: u32,
+    rgba_h: u32,
+    canvas_id: u32,
+    canvas_w: u32,
+    canvas_h: u32,
+    canvas_ready: bool,
     uploaded: Option<u64>,
     cover: bool,
     logos: [bool; 4],
@@ -502,6 +511,9 @@ impl Art {
             self.source_media as usize
         }
     }
+    fn uses_canvas(&self) -> bool {
+        radio_on(self.flags) && self.cover && self.canvas_ready && self.canvas_id != 0
+    }
     fn image_key(&self) -> u64 {
         if !radio_on(self.flags) {
             return LOGO_KEYS[0];
@@ -516,6 +528,13 @@ impl Art {
 static ART: Mutex<Art> = Mutex::new(Art {
     revision: 0,
     bytes: Vec::new(),
+    rgba: Vec::new(),
+    rgba_w: 0,
+    rgba_h: 0,
+    canvas_id: 0,
+    canvas_w: 0,
+    canvas_h: 0,
+    canvas_ready: false,
     uploaded: None,
     cover: false,
     logos: [false; 4],
@@ -541,12 +560,56 @@ pub fn publish(runtime: *mut c_void, info: Option<&Info>, flags: u32) {
     if info.artwork_revision == 0 {
         art.revision = 0;
         art.bytes.clear();
+        art.rgba_w = 0;
+        art.rgba_h = 0;
         return;
     }
     if info.title[0] == 0 && info.artist[0] == 0 {
         art.bytes.clear();
+        art.rgba_w = 0;
+        art.rgba_h = 0;
         return;
     }
+    // Prefer pre-decoded RGBA8 pixels so the render thread updates a persistent
+    // streaming GPU canvas in-place without decoding JPEG or recreating textures.
+    let mut w = 0u32;
+    let mut h = 0u32;
+    let rgba_len = unsafe {
+        spotify_radio_artwork_rgba(
+            runtime,
+            info.artwork_revision,
+            std::ptr::null_mut(),
+            0,
+            &mut w,
+            &mut h,
+        )
+    };
+    if rgba_len > 0
+        && w > 0
+        && h > 0
+        && rgba_len == (w as usize).saturating_mul(h as usize).saturating_mul(4)
+        && rgba_len <= 4 * 1024 * 1024
+    {
+        art.rgba.resize(rgba_len, 0);
+        let copied = unsafe {
+            spotify_radio_artwork_rgba(
+                runtime,
+                info.artwork_revision,
+                art.rgba.as_mut_ptr(),
+                rgba_len,
+                &mut w,
+                &mut h,
+            )
+        };
+        if copied == rgba_len {
+            art.rgba_w = w;
+            art.rgba_h = h;
+            art.bytes.clear();
+            art.revision = info.artwork_revision;
+            return;
+        }
+    }
+    // Fallback for minimal-deps builds without gdk-pixbuf: pass encoded JPEG/PNG bytes.
     let n = unsafe {
         spotify_radio_artwork(runtime, info.artwork_revision, std::ptr::null_mut(), 0)
     };
@@ -559,7 +622,68 @@ pub fn publish(runtime: *mut c_void, info: Option<&Info>, flags: u32) {
     } == n
     {
         art.bytes = bytes;
+        art.rgba_w = 0;
+        art.rgba_h = 0;
         art.revision = info.artwork_revision;
+    }
+}
+unsafe fn sync_cover(o: &Overlay, art: &mut Art) {
+    if art.uploaded == Some(art.revision) {
+        return;
+    }
+    art.uploaded = Some(art.revision);
+    if art.rgba_w > 0
+        && art.rgba_h > 0
+        && art.rgba.len() == (art.rgba_w as usize).saturating_mul(art.rgba_h as usize).saturating_mul(4)
+    {
+        if art.canvas_id == 0 || art.canvas_w != art.rgba_w || art.canvas_h != art.rgba_h {
+            if art.canvas_id != 0 {
+                unsafe { (o.canvas_destroy)(o.ctx, art.canvas_id) };
+            }
+            art.canvas_id = unsafe { (o.canvas_create)(o.ctx, art.rgba_w, art.rgba_h) };
+            art.canvas_w = art.rgba_w;
+            art.canvas_h = art.rgba_h;
+        }
+        if art.canvas_id != 0 {
+            let stride = art.rgba_w * 4;
+            art.canvas_ready = unsafe {
+                (o.canvas_update)(
+                    o.ctx,
+                    art.canvas_id,
+                    art.rgba.as_ptr(),
+                    art.rgba.len(),
+                    stride,
+                ) != 0
+            };
+            art.cover = art.canvas_ready;
+            return;
+        }
+    }
+    art.canvas_ready = false;
+    if art.bytes.is_empty() {
+        // No cover for this track: show station logo without releasing GPU textures mid-frame.
+        art.cover = false;
+        return;
+    }
+    let mut width = 0;
+    let mut height = 0;
+    unsafe {
+        (o.image_release_memory)(o.ctx, COVER_KEY);
+        art.cover = (o.image_load_memory)(
+            o.ctx,
+            COVER_KEY,
+            art.bytes.as_ptr(),
+            art.bytes.len(),
+            &mut width,
+            &mut height,
+        ) != 0;
+    }
+}
+unsafe fn paint_art(o: &Overlay, art: &Art, x: f32, y: f32, w: f32, h: f32) -> bool {
+    if art.uses_canvas() {
+        unsafe { (o.canvas_draw)(o.ctx, art.canvas_id, x, y, w, h, 1., 1., 1., 1.) != 0 }
+    } else {
+        unsafe { (o.image_draw_memory)(o.ctx, art.image_key(), x, y, w, h, 1., 1., 1., 1., 0) != 0 }
     }
 }
 unsafe fn load_logo(o: &Overlay, art: &mut Art, kind: usize) {
@@ -633,25 +757,11 @@ pub fn draw_art(o: &Overlay, x: f32, y: f32, w: f32, h: f32) -> bool {
     let Ok(mut art) = ART.try_lock() else {
         return false;
     };
-    let mut width = 0;
-    let mut height = 0;
     unsafe {
         let kind = art.logo_kind();
         load_logo(o, &mut art, kind);
-        if art.uploaded != Some(art.revision) {
-            (o.image_release_memory)(o.ctx, COVER_KEY);
-            art.cover = !art.bytes.is_empty()
-                && (o.image_load_memory)(
-                    o.ctx,
-                    COVER_KEY,
-                    art.bytes.as_ptr(),
-                    art.bytes.len(),
-                    &mut width,
-                    &mut height,
-                ) != 0;
-            art.uploaded = Some(art.revision);
-        }
-        (o.image_draw_memory)(o.ctx, art.image_key(), x, y, w, h, 1., 1., 1., 1., 0) != 0
+        sync_cover(o, &mut art);
+        paint_art(o, &art, x, y, w, h)
     }
 }
 
@@ -696,25 +806,10 @@ pub extern "C" fn draw(o: &Overlay) {
         if !any_visible {
             return;
         }
-        let mut w = 0;
-        let mut h = 0;
         unsafe {
             let kind = art.logo_kind();
             load_logo(o, &mut art, kind);
-            if art.uploaded != Some(art.revision) {
-                (o.image_release_memory)(o.ctx, COVER_KEY);
-                art.cover = !art.bytes.is_empty()
-                    && (o.image_load_memory)(
-                        o.ctx,
-                        COVER_KEY,
-                        art.bytes.as_ptr(),
-                        art.bytes.len(),
-                        &mut w,
-                        &mut h,
-                    ) != 0;
-                art.uploaded = Some(art.revision);
-            }
-            let key = art.image_key();
+            sync_cover(o, &mut art);
             for t in live_tiles.into_iter().flatten() {
                 let r = t.rect;
                 let c = t.clip;
@@ -728,18 +823,13 @@ pub extern "C" fn draw(o: &Overlay) {
                     c.w * o.width,
                     c.h * o.height,
                 );
-                (o.image_draw_memory)(
-                    o.ctx,
-                    key,
+                paint_art(
+                    o,
+                    &art,
                     r.x * o.width,
                     r.y * o.height,
                     r.w * o.width,
                     r.h * o.height,
-                    1.,
-                    1.,
-                    1.,
-                    1.,
-                    0,
                 );
                 (o.pop_clip)(o.ctx);
             }
@@ -758,6 +848,13 @@ mod tests {
         let mut art = Art {
             revision: 42,
             bytes: vec![1],
+            rgba: Vec::new(),
+            rgba_w: 0,
+            rgba_h: 0,
+            canvas_id: 7,
+            canvas_w: 192,
+            canvas_h: 192,
+            canvas_ready: true,
             uploaded: Some(42),
             cover: true,
             logos: [true; 4],
@@ -769,15 +866,19 @@ mod tests {
             tiles: [None, None],
         };
         assert_eq!(art.image_key(), COVER_KEY);
+        assert!(art.uses_canvas());
         for flags in [on & !POWERED, on & !SELECTED, on & !VALID, 0] {
             art.flags = flags;
             assert_eq!(art.image_key(), LOGO_KEYS[0]);
+            assert!(!art.uses_canvas());
         }
         // Power-on restores an unchanged cover without needing a new revision.
         art.flags = on;
         assert_eq!(art.image_key(), COVER_KEY);
+        assert!(art.uses_canvas());
         art.cover = false;
         assert_eq!(art.image_key(), LOGO_KEYS[0]);
+        assert!(!art.uses_canvas());
         for source in 1..=3 {
             art.source_media = source;
             assert_eq!(art.image_key(), LOGO_KEYS[source as usize]);

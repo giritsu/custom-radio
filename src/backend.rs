@@ -119,6 +119,15 @@ unsafe extern "C" {
         bytes: *mut u8,
         capacity: usize,
     ) -> usize;
+    #[link_name = "radio_adapter_artwork_rgba"]
+    pub fn spotify_radio_artwork_rgba(
+        runtime: *mut c_void,
+        revision: u64,
+        bytes: *mut u8,
+        capacity: usize,
+        width: *mut u32,
+        height: *mut u32,
+    ) -> usize;
     pub fn spotify_radio_destroy(runtime: *mut c_void);
     pub fn spotify_radio_now() -> u64;
     pub fn sr_personal_create() -> *mut c_void;

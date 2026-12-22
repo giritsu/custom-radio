@@ -70,6 +70,14 @@ extern "C" size_t radio_adapter_artwork(void* pointer, uint64_t revision, unsign
     auto* adapter = static_cast<Adapter*>(pointer);
     return adapter ? fm::native::full_runtime_artwork(adapter->runtime, revision, bytes, capacity) : 0;
 }
+extern "C" size_t radio_adapter_artwork_rgba(
+    void* pointer, uint64_t revision, unsigned char* bytes, size_t capacity, uint32_t* width, uint32_t* height)
+{
+    auto* adapter = static_cast<Adapter*>(pointer);
+    return adapter
+        ? fm::native::full_runtime_artwork_rgba(adapter->runtime, revision, bytes, capacity, width, height)
+        : 0;
+}
 extern "C" uint64_t radio_adapter_station(void* pointer)
 {
     auto* adapter = static_cast<Adapter*>(pointer);
