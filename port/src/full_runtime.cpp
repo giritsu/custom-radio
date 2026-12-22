@@ -1928,13 +1928,14 @@ extern "C" size_t full_runtime_tracks(void* pointer, TrackRow* out, size_t capac
         if (header) *header = hdr;
         return 0;
     }
-    const auto snap = g_engine.track_list();
+    const bool want_rows = out != nullptr && capacity > 0;
+    const auto snap = g_engine.track_list(want_rows);
     hdr.station = snap.station;
     hdr.current_index = snap.current_index;
-    hdr.total = static_cast<uint32_t>(snap.tracks.size());
+    hdr.total = snap.total;
     hdr.flags = (snap.media_app ? 1u : 0u) | (snap.stream ? 2u : 0u) | (snap.loading ? 4u : 0u);
     if (header) *header = hdr;
-    if (!out || capacity == 0) return 0;
+    if (!want_rows) return 0;
     const size_t count = std::min(capacity, snap.tracks.size());
     for (size_t i = 0; i < count; ++i) {
         out[i] = TrackRow{};

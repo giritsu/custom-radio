@@ -15,7 +15,7 @@ use pengvin_mod::{
     overlay::{Overlay, Utf8},
 };
 use std::sync::{
-    Mutex,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
@@ -201,13 +201,60 @@ struct View {
     close_hint: String,
 }
 
+impl View {
+    fn empty() -> Self {
+        Self {
+            header: MenuHeader::default(),
+            rows: Vec::new(),
+            info: Info::default(),
+            playback: PlaybackInfo::default(),
+            hud_allowed: true,
+            tracks_header: TrackListHeader::default(),
+            tracks: Vec::new(),
+            filtered_tracks: Vec::new(),
+            queue_open: false,
+            queue_typing: false,
+            queue_query: String::new(),
+            queue_selected: 0,
+            queue_scroll: 0,
+            settings_scroll: 0,
+            close_hint: "F2  Close".to_owned(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Capture {
     active: bool,
     typing: bool,
 }
 
-static VIEW: Mutex<Option<View>> = Mutex::new(None);
+// Double-buffered immutable snapshot: update() prepares a recycled View off-lock
+// (including all FFI calls) and swaps the Arc in nanoseconds, so draw() and
+// draw_hud() never contend with FFI and never drop a frame.
+static VIEW: Mutex<Option<Arc<View>>> = Mutex::new(None);
+static VIEW_POOL: Mutex<Vec<View>> = Mutex::new(Vec::new());
+
+fn snapshot_view() -> Option<Arc<View>> {
+    VIEW.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn take_scratch_view() -> View {
+    VIEW_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+        .unwrap_or_else(View::empty)
+}
+
+fn recycle_view(arc: Arc<View>) {
+    if let Ok(view) = Arc::try_unwrap(arc) {
+        let mut pool = VIEW_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < 2 {
+            pool.push(view);
+        }
+    }
+}
 static UI: Mutex<UiState> = Mutex::new(UiState {
     queue_open: false,
     queue_typing: false,
@@ -394,16 +441,13 @@ pub fn pre_input(
         let hit = HITMAP.lock().unwrap_or_else(|e| e.into_inner());
         let mut ui = UI.lock().unwrap_or_else(|e| e.into_inner());
         ui.close_hint = hint.clone();
-        let (tracks_station, total_rows, total_filtered) = {
-            let guard = VIEW.lock().unwrap_or_else(|e| e.into_inner());
-            guard.as_ref().map_or((-1, 0, 0), |v| {
-                (
-                    v.tracks_header.station,
-                    v.rows.len(),
-                    v.filtered_tracks.len(),
-                )
-            })
-        };
+        let (tracks_station, total_rows, total_filtered) = snapshot_view().map_or((-1, 0, 0), |v| {
+            (
+                v.tracks_header.station,
+                v.rows.len(),
+                v.filtered_tracks.len(),
+            )
+        });
 
         for action in actions {
             match action {
@@ -610,18 +654,15 @@ pub fn pre_input(
     let tab_backward = (tab_pressed && shift_held) || lb_pressed;
 
     let skip_native_input = if ui.queue_open {
-        let (station, filtered_len, selected_track) = {
-            let guard = VIEW.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(v) = guard.as_ref() {
-                let track_idx = v
-                    .filtered_tracks
-                    .get(ui.queue_selected)
-                    .and_then(|&ti| v.tracks.get(ti))
-                    .map(|t| t.index);
-                (v.tracks_header.station, v.filtered_tracks.len(), track_idx)
-            } else {
-                (-1, 0, None)
-            }
+        let (station, filtered_len, selected_track) = if let Some(v) = snapshot_view() {
+            let track_idx = v
+                .filtered_tracks
+                .get(ui.queue_selected)
+                .and_then(|&ti| v.tracks.get(ti))
+                .map(|t| t.index);
+            (v.tracks_header.station, v.filtered_tracks.len(), track_idx)
+        } else {
+            (-1, 0, None)
         };
 
         if tab_forward {
@@ -695,14 +736,11 @@ pub fn pre_input(
     } else {
         // Do not hijack Tab/LB/RB into Queue while C++ is capturing a key/pad binding
         // or inside a child sub-page (e.g. recording RB on the Advanced/Controls tabs).
-        let native_busy = {
-            let guard = VIEW.lock().unwrap_or_else(|e| e.into_inner());
-            guard.as_ref().is_some_and(|v| {
-                v.rows
-                    .iter()
-                    .any(|r| r.flags & (ROW_RECORDING | ROW_CHILD) != 0)
-            })
-        };
+        let native_busy = snapshot_view().is_some_and(|v| {
+            v.rows
+                .iter()
+                .any(|r| r.flags & (ROW_RECORDING | ROW_CHILD) != 0)
+        });
         if !before.typing
             && !native_busy
             && ((before.tab == 5 && tab_forward) || (before.tab == 0 && tab_backward))
@@ -737,33 +775,17 @@ pub fn update(
         ui.queue_typing = false;
     }
 
-    let mut guard = VIEW.lock().unwrap_or_else(|e| e.into_inner());
-    let view = guard.get_or_insert_with(|| View {
-        header,
-        rows: Vec::new(),
-        info: Info::default(),
-        playback: PlaybackInfo::default(),
-        hud_allowed: true,
-        tracks_header: TrackListHeader::default(),
-        tracks: Vec::new(),
-        filtered_tracks: Vec::new(),
-        queue_open: false,
-        queue_typing: false,
-        queue_query: String::new(),
-        queue_selected: 0,
-        queue_scroll: 0,
-        settings_scroll: 0,
-        close_hint: "F2  Close".to_owned(),
-    });
+    let mut view = take_scratch_view();
     view.header = header;
     view.info = info.clone();
     view.playback = playback;
     view.hud_allowed = hud_allowed;
-    view.close_hint = if ui.close_hint.is_empty() {
-        "F2  Close".to_owned()
+    view.close_hint.clear();
+    if ui.close_hint.is_empty() {
+        view.close_hint.push_str("F2  Close");
     } else {
-        ui.close_hint.clone()
-    };
+        view.close_hint.push_str(&ui.close_hint);
+    }
 
     if header.active {
         let requested = (header.row_count as usize).min(MAX_ROWS);
@@ -828,7 +850,8 @@ pub fn update(
         }
         view.queue_open = ui.queue_open;
         view.queue_typing = ui.queue_typing;
-        view.queue_query = ui.queue_query.clone();
+        view.queue_query.clear();
+        view.queue_query.push_str(&ui.queue_query);
         view.queue_selected = ui.queue_selected;
         view.queue_scroll = ui.queue_scroll;
         view.settings_scroll = ui.settings_scroll;
@@ -839,13 +862,23 @@ pub fn update(
         view.queue_open = false;
         view.queue_typing = false;
     }
+    drop(ui);
+    let prev = {
+        let mut guard = VIEW.lock().unwrap_or_else(|e| e.into_inner());
+        guard.replace(Arc::new(view))
+    };
+    if let Some(old) = prev {
+        recycle_view(old);
+    }
     ACTIVE.store(header.active, Ordering::Release);
     header
 }
 
 pub fn clear() {
     ACTIVE.store(false, Ordering::Release);
-    VIEW.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let prev = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(prev);
+    VIEW_POOL.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// Applies capture only to the actual native active/typing state. In
@@ -1175,13 +1208,11 @@ pub fn draw(overlay: &Overlay) -> bool {
         let Ok(_life) = LIFETIME.try_read() else {
             return false;
         };
-        let Ok(guard) = VIEW.try_lock() else {
-            return active();
-        };
-        let Some(view) = guard.as_ref() else {
+        let Some(view) = snapshot_view() else {
             return false;
         };
         if !view.header.active {
+            recycle_view(view);
             return false;
         }
         let cursor = crate::services::get()
@@ -1192,7 +1223,8 @@ pub fn draw(overlay: &Overlay) -> bool {
                     .ok()
                     .and_then(|m| m.has_pos.then_some((m.x, m.y)))
             });
-        paint(overlay, view, cursor);
+        paint(overlay, &view, cursor);
+        recycle_view(view);
         true
     })
     .unwrap_or_else(|_| active())
@@ -2429,17 +2461,16 @@ pub fn draw_hud(overlay: &Overlay) -> bool {
         let Ok(_life) = LIFETIME.try_read() else {
             return false;
         };
-        let Ok(guard) = VIEW.try_lock() else {
-            return false;
-        };
-        let Some(view) = guard.as_ref() else {
+        let Some(view) = snapshot_view() else {
             return false;
         };
         if view.header.active || !view.hud_allowed || overlay.width <= 0.0 || overlay.height <= 0.0
         {
+            recycle_view(view);
             return false;
         }
-        paint_hud(overlay, view);
+        paint_hud(overlay, &view);
+        recycle_view(view);
         true
     })
     .unwrap_or(false)

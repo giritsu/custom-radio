@@ -761,7 +761,7 @@ void RadioEngine::set_files(std::vector<std::wstring> files)
     files_new_ = true;
 }
 
-TrackListSnapshot RadioEngine::track_list() const
+TrackListSnapshot RadioEngine::track_list(bool include_tracks) const
 {
     TrackListSnapshot snap;
     const int st = station_.load();
@@ -790,6 +790,8 @@ TrackListSnapshot RadioEngine::track_list() const
             snap.loading = true;
             return snap;
         }
+        snap.total = static_cast<uint32_t>(pl->size());
+        if (!include_tracks) return snap;
         snap.tracks.reserve(pl->size());
         for (size_t i = 0; i < pl->size(); ++i) {
             const auto& t = (*pl)[i];
@@ -798,7 +800,8 @@ TrackListSnapshot RadioEngine::track_list() const
         return snap;
     }
     std::lock_guard<std::mutex> lk(files_mu_);
-    snap.tracks = local_tracks_;
+    snap.total = static_cast<uint32_t>(local_tracks_.size());
+    if (include_tracks) snap.tracks = local_tracks_;
     return snap;
 }
 

@@ -48,6 +48,7 @@ struct TrackEntry {
 struct TrackListSnapshot {
     int station = -1;
     int current_index = -1;
+    uint32_t total = 0;
     bool media_app = false;
     bool stream = false;
     bool loading = false;
@@ -85,7 +86,7 @@ public:
     void set_shuffle(bool on);
     void set_crossfade_ms(int ms) { crossfade_ms_.store(std::clamp(ms, 0, 8000), std::memory_order_relaxed); }
     void set_eq_preset(int preset) { eq_preset_.store(std::clamp(preset, 0, 4), std::memory_order_relaxed); }
-    TrackListSnapshot track_list() const;
+    TrackListSnapshot track_list(bool include_tracks = true) const;
     bool jump_to_track(int station, int index);
     // Repeat (issue #57): the song playing now is marked to play again, repeat_count times (0 = until
     // the mark is taken off). Changing the song or the source takes it off; so does using it up.
