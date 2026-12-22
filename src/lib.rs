@@ -445,7 +445,6 @@ pub(crate) fn tick(_frame: u32, _dt: f64, player: bool) {
 pub(crate) fn shutdown() {
     let _life = LIFETIME.write().unwrap_or_else(|error| error.into_inner());
     let services_ref = services::get();
-    services::mark_shutdown();
     world_mix::shutdown();
     HOOK_GATE.store(0, std::sync::atomic::Ordering::Release);
     if let Some(s) = services_ref {
@@ -459,6 +458,7 @@ pub(crate) fn shutdown() {
         unsafe { radio_adapter_destroy(c.backend as *mut _) };
         drop(c.audio);
     }
+    services::mark_shutdown();
 }
 
 pub(crate) fn initialize(s: Services, hooks: &Hooks) -> bool {

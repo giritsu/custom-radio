@@ -964,7 +964,18 @@ void Runtime::build_sources()
         if (idx < 0 || idx >= static_cast<int>(stations.size())) return false;
         return slot_wanted(idx);
     };
-    int start = std::clamp(g_cfg.start_station, 0, static_cast<int>(stations.size()) - 1);
+    // Resolve numeric start_station against enabled/visible sources so disabled
+    // media slots (Spotify/Apple Music/TIDAL) never shift start_station configs.
+    std::vector<int> visible_slots;
+    visible_slots.reserve(stations.size());
+    for (int i = 0; i < static_cast<int>(stations.size()); ++i) {
+        if (slot_enabled(i)) visible_slots.push_back(i);
+    }
+    int start = 0;
+    if (!visible_slots.empty()) {
+        const int want = std::clamp(g_cfg.start_station, 0, static_cast<int>(visible_slots.size()) - 1);
+        start = visible_slots[static_cast<size_t>(want)];
+    }
     if (!saved_id.empty()) {
         const auto match = std::find(ids.begin(), ids.end(), saved_id);
         if (match != ids.end()) start = static_cast<int>(std::distance(ids.begin(), match));
@@ -1048,7 +1059,8 @@ void Runtime::start_plex_if_needed()
     if (plex_started || !startup_plex.on()) return;
     plex_started = true;
     plex_start(&log_line, startup_plex.config, startup_plex.sources, [this](int index, std::string name, std::vector<YtTrack> list, std::string key) {
-        List item{List::plex};
+        List item{};
+        item.kind = List::plex;
         item.slot = index >= 0 && index < static_cast<int>(plex_slots.size()) ? plex_slots[index] : -1;
         item.name = std::move(name);
         item.id = key.empty() ? std::string() : plex_scope + opaque_id("list:", key);
@@ -1063,7 +1075,8 @@ void Runtime::start_subsonic_if_needed()
     if (subsonic_started || !startup_subsonic.on()) return;
     subsonic_started = true;
     subsonic_start(&log_line, startup_subsonic, startup_subsonic_wanted, [this](int index, std::string name, std::vector<YtTrack> list, std::string key) {
-        List item{List::subsonic};
+        List item{};
+        item.kind = List::subsonic;
         item.slot = index >= 0 && index < static_cast<int>(subsonic_slots.size()) ? subsonic_slots[index] : -1;
         item.name = std::move(name);
         item.id = key.empty() ? std::string() : subsonic_scope + opaque_id("list:", key);

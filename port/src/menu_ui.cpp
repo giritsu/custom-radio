@@ -1156,7 +1156,7 @@ Menu::Target Menu::hit(float x, float y, unsigned long long now) const {
     }
     if (n>page_size && list_scrollbar.contains(x,y)) {
         const auto ratio=(y-list_scrollbar.y)/list_scrollbar.h;
-        return {Target::scrollbar,first,std::clamp((int)(ratio*n),0,n-1)};
+        return {Target::scrollbar,first,std::clamp((int)(ratio*n),0,n-1),{},Footer::rows};
     }
     if (slider_default_button.contains(x,y))
         if (const auto f=inline_field(false); f && percent(*f))
@@ -1164,8 +1164,8 @@ Menu::Target Menu::hit(float x, float y, unsigned long long now) const {
     if (default_action() && editor_default_button.contains(x,y))
         return {Target::action, first, 0, {}, Footer::reset};
     if (stepper_editor()) {
-        if (minus_button.contains(x,y)) return {Target::minus,first};
-        if (plus_button.contains(x,y)) return {Target::plus,first};
+        if (minus_button.contains(x,y)) return {Target::minus,first,0,{},Footer::rows};
+        if (plus_button.contains(x,y)) return {Target::plus,first,0,{},Footer::rows};
     }
     return {};
 }

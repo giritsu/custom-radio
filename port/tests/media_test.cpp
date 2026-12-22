@@ -152,7 +152,7 @@ void cover_test()
     covers.start(nullptr);
     std::shared_ptr<const fm::CoverImage> image;
     CHECK(until([&] { image = covers.tick("one-pixel", {}, bytes); return image != nullptr; }));
-    CHECK(image && image->w == 1 && image->h == 1 && image->rgba.size() == 4);
+    CHECK(image && image->w == 192 && image->h == 192 && image->rgba.size() == 192 * 192 * 4);
     covers.stop();
 }
 

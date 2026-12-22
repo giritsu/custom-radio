@@ -213,6 +213,7 @@ void run()
         player.clear();
         last_key.clear();
         last_art.clear();
+        art_fetcher.cancel();
         cached_art.reset();
         track = {};
         changed_direct_volume = false;
@@ -296,7 +297,12 @@ void run()
                 track = std::move(chosen_track);
                 last_key.clear();
                 last_art.clear();
+                art_fetcher.cancel();
                 cached_art.reset();
+                {
+                    std::lock_guard lock(g_mu);
+                    g_state.art.reset();
+                }
                 changed_direct_volume = false;
                 last_want = -1;
                 user_paused = seen_playing = false;

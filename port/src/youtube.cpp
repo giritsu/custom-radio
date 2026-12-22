@@ -543,19 +543,20 @@ std::vector<YtTrack> list(const std::string& url, std::string* name = nullptr, b
     const bool is_playlist = !list_id.empty() || url.find("/playlist") != std::string::npos ||
                              url.find("/sets/") != std::string::npos;
     // YouTube Mixes (list=RD...) are infinite paginated feeds: without --playlist-end
-    // yt-dlp loops until the process timeout and produces 0 bytes. Cap Mixes to 100
-    // tracks and regular playlists to 500 tracks so link checks finish in seconds.
+    // yt-dlp loops until the process timeout and produces 0 bytes. Cap only endless
+    // Mixes to 100 tracks; regular playlists and SoundCloud sets stay uncapped.
     const bool is_mix = list_id.rfind("RD", 0) == 0;
     Args args{full ? "-i" : "--flat-playlist"};
     if (is_playlist) {
         args.push_back("--yes-playlist");
-        if (!full) {
+        if (!full && is_mix) {
             args.push_back("--playlist-end");
-            args.push_back(is_mix ? "100" : "500");
+            args.push_back("100");
+            L("youtube: capping infinite Mix %s to 100 tracks", url.c_str());
         }
     }
     args.insert(args.end(), {"-J", "--", url});
-    run(ytdlp_args(args), text, full ? 900000 : 90000, &code, &err);
+    run(ytdlp_args(args), text, full ? 900000 : (is_mix ? 90000 : 180000), &code, &err);
     Json root;
     JsonParser parser{text.data(), text.data() + text.size()};
     if (text.empty() || code != 0 || !parser.value(root) || root.kind != Json::Obj) {
