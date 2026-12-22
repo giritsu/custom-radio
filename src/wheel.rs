@@ -23,7 +23,7 @@ const IMAGE: usize = 0x619dba0;
 const LIST: usize = 0x631b060;
 const NAMES: [u32; 3] = [0xf73ec61a, 0x9809dd82, 0x9cd9cb41];
 static TILE_DIAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static TILE_IMAGE: AtomicUsize = AtomicUsize::new(0);
+static TILE_IMAGES: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static TILE_CONTEXT: AtomicUsize = AtomicUsize::new(0);
 const LOGO_CUSTOM: &[u8] = include_bytes!("../port/assets/custom.png");
 const LOGO_SPOTIFY: &[u8] = include_bytes!("../port/assets/spotify.png");
@@ -254,8 +254,11 @@ struct Tile {
     clip: Rect,
     selected: bool,
     visible: bool,
-    at: u64,
     image: usize,
+    content: usize,
+    cell: usize,
+    list: usize,
+    viewport: usize,
     context: usize,
 }
 fn visible(s: &Services, mut w: usize, root: usize) -> bool {
@@ -276,7 +279,82 @@ fn visible(s: &Services, mut w: usize, root: usize) -> bool {
     }
     false
 }
-fn tile(s: &Services, r: &Registry) -> Option<Tile> {
+fn measure_tile(
+    s: &Services,
+    context: usize,
+    viewport: usize,
+    list: usize,
+    cell: usize,
+    content: usize,
+    image: usize,
+) -> Option<Tile> {
+    let clip = Rect::read(s, viewport)?;
+    let scroll = Rect::read(s, list)?;
+    let root = Rect::read(s, context + 0x18)?;
+    let mut rect = Rect::read(s, content)?;
+    // Children retain their layout origin while the carousel scrolls its list.
+    rect.x += scroll.x - clip.x;
+    rect.y += scroll.y - clip.y;
+    let selected = (rect.x + rect.w * 0.5 - (clip.x + clip.w * 0.5)).abs() < 2.;
+    Some(Tile {
+        rect: rect.normalized(root)?,
+        clip: clip.normalized(root)?,
+        selected,
+        visible: visible(s, image, context + 0x18),
+        image,
+        content,
+        cell,
+        list,
+        viewport,
+        context,
+    })
+}
+/// Re-validates a cached carousel tile and reads its live scroll geometry and
+/// visibility directly from title memory so the overlay tracks smooth wheel
+/// scrolling at full framerate without expiring between layout passes.
+fn remeasure_tile(s: &Services, cached: Tile) -> Option<Tile> {
+    if cached.image == 0
+        || cached.content == 0
+        || cached.cell == 0
+        || cached.list == 0
+        || cached.viewport == 0
+        || cached.context == 0
+    {
+        return None;
+    }
+    if s.ptr(cached.image)? != s.host.base + IMAGE
+        || s.u32(cached.image + 0x80)? != SCREEN
+        || s.u32(cached.image + 0x134)? != 0xfdfa48e7
+        || s.u64(cached.image + 0x178)? != 0
+    {
+        return None;
+    }
+    if s.ptr(cached.image + 0x70)? != cached.content
+        || s.ptr(cached.content + 0x70)? != cached.cell
+        || s.ptr(cached.cell + 0x70)? != cached.list
+    {
+        return None;
+    }
+    if s.ptr(cached.list)? != s.host.base + LIST
+        || s.u32(cached.list + 0x80)? != SCREEN
+        || s.u32(cached.list + 0x134)? != 0x01d5b133
+        || s.u32(cached.list + 0x1c4)? != 25
+        || s.ptr(cached.list + 0x70)? != cached.viewport
+        || s.ptr(cached.viewport)? != s.host.base + 0x6311690
+    {
+        return None;
+    }
+    measure_tile(
+        s,
+        cached.context,
+        cached.viewport,
+        cached.list,
+        cached.cell,
+        cached.content,
+        cached.image,
+    )
+}
+fn discover_tiles(s: &Services, r: &Registry) -> Option<[Option<Tile>; 2]> {
     let list = widget(s, r, r.list, LIST, 0x01d5b133)?;
     // 23 broadcast stations plus the two wraparound cells. A different list is
     // not the new station's carousel and must not be painted or rebound.
@@ -287,14 +365,13 @@ fn tile(s: &Services, r: &Registry) -> Option<Tile> {
     if s.ptr(viewport)? != s.host.base + 0x6311690 {
         return None;
     }
-    let clip = Rect::read(s, viewport)?;
-    let scroll = Rect::read(s, list)?;
-    let root = Rect::read(s, r.context + 0x18)?;
-    let mut empty = None;
+    // Custom Radio is appended at the end of the 23-station list, so the 25-cell
+    // carousel can legitimately contain both the primary cell and its wraparound
+    // twin in a distinct cell container. Duplicate empty images inside the same
+    // cell/content or more than two empty cells still fail closed.
+    let mut slots: [Option<(usize, usize, usize)>; 2] = [None, None];
     for index in &r.images {
         let w = widget(s, r, *index, IMAGE, 0xfdfa48e7)?;
-        // This private station is the only broadcast icon with no texture
-        // binding. An absent/ambiguous binding fails closed.
         if s.u64(w + 0x178)? != 0 {
             continue;
         }
@@ -303,11 +380,19 @@ fn tile(s: &Services, r: &Registry) -> Option<Tile> {
         if s.ptr(cell + 0x70) != Some(list) {
             continue;
         }
-        if empty.replace((w, content)).is_some() {
+        if slots[0].is_none() {
+            slots[0] = Some((w, content, cell));
+        } else if slots[1].is_none() {
+            let (_, prev_content, prev_cell) = slots[0].unwrap();
+            if content == prev_content || cell == prev_cell {
+                return None;
+            }
+            slots[1] = Some((w, content, cell));
+        } else {
             return None;
         }
     }
-    let Some((image, content)) = empty else {
+    if slots[0].is_none() {
         if !TILE_DIAG.swap(true, Ordering::Relaxed)
             && let Some(services) = crate::SERVICES::get()
         {
@@ -325,51 +410,76 @@ fn tile(s: &Services, r: &Registry) -> Option<Tile> {
             ));
         }
         return None;
-    };
-    let mut rect = Rect::read(s, content)?;
-    // Children retain their layout origin while the carousel scrolls its list.
-    rect.x += scroll.x - clip.x;
-    rect.y += scroll.y - clip.y;
-    let selected = (rect.x + rect.w * 0.5 - (clip.x + clip.w * 0.5)).abs() < 2.;
-    Some(Tile {
-        rect: rect.normalized(root)?,
-        clip: clip.normalized(root)?,
-        selected,
-        visible: visible(s, image, r.context + 0x18),
-        at: now(),
-        image,
-        context: r.context,
-    })
+    }
+    let mut out = [None; 2];
+    for (dst, src) in out.iter_mut().zip(slots) {
+        if let Some((image, content, cell)) = src {
+            *dst = Some(measure_tile(s, r.context, viewport, list, cell, content, image)?);
+        }
+    }
+    Some(out)
+}
+#[cfg(test)]
+fn tile(s: &Services, r: &Registry) -> Option<Tile> {
+    discover_tiles(s, r)?[0]
 }
 pub fn selected(s: &Services, context: usize) -> Option<bool> {
     REGISTRY.with(|r| {
         let r = r.borrow();
         let r = r.as_ref()?;
         (r.context == context).then_some(())?;
-        Some(tile(s, r)?.selected)
+        let tiles = discover_tiles(s, r)?;
+        Some(tiles.into_iter().flatten().any(|t| t.selected))
     })
 }
+fn store_tile_atoms(tiles: &[Option<Tile>; 2]) {
+    TILE_IMAGES[0].store(tiles[0].map_or(0, |t| t.image), Ordering::Relaxed);
+    TILE_IMAGES[1].store(tiles[1].map_or(0, |t| t.image), Ordering::Relaxed);
+    let ctx = tiles[0]
+        .or(tiles[1])
+        .map_or(0, |t| t.context);
+    TILE_CONTEXT.store(ctx, Ordering::Relaxed);
+}
 pub fn update(s: &Services, context: usize) -> Option<bool> {
-    let tile = REGISTRY.with(|r| {
+    let tiles = REGISTRY.with(|r| {
         let r = r.borrow();
         let r = r.as_ref()?;
         (r.context == context).then_some(())?;
-        tile(s, r)
+        discover_tiles(s, r)
     });
-    TILE_IMAGE.store(tile.map_or(0, |t| t.image), Ordering::Relaxed);
-    TILE_CONTEXT.store(tile.map_or(0, |t| t.context), Ordering::Relaxed);
-    if let Ok(mut art) = ART.try_lock() {
-        art.tile = tile.unwrap_or_default();
+    if let Some(tiles) = tiles {
+        store_tile_atoms(&tiles);
+        if let Ok(mut art) = ART.try_lock() {
+            art.tiles = tiles;
+        }
+        return Some(tiles.into_iter().flatten().any(|t| t.selected));
     }
-    tile.map(|t| t.selected)
+    // Transient layout states while scrolling (e.g., another icon briefly unbound)
+    // must not wipe a still-valid cached Custom tile. Re-verify existing slots first.
+    if let Ok(mut art) = ART.try_lock() {
+        let mut kept = [None; 2];
+        for (dst, prev) in kept.iter_mut().zip(art.tiles) {
+            if let Some(prev) = prev {
+                *dst = remeasure_tile(s, prev);
+            }
+        }
+        art.tiles = kept;
+        store_tile_atoms(&kept);
+    }
+    None
 }
 /// The radio carousel was measured and every ancestor is visible now. Re-checking the
-/// cached widget each tick avoids a stale 250 ms timestamp disabling the wheel controls
+/// cached widget each tick avoids a stale timestamp disabling the wheel controls
 /// and HUD while the wheel stays open.
 pub fn tile_visible(s: &Services) -> bool {
-    let image = TILE_IMAGE.load(Ordering::Relaxed);
     let context = TILE_CONTEXT.load(Ordering::Relaxed);
-    image != 0 && context != 0 && visible(s, image, context + 0x18)
+    if context == 0 {
+        return false;
+    }
+    TILE_IMAGES.iter().any(|slot| {
+        let image = slot.load(Ordering::Relaxed);
+        image != 0 && visible(s, image, context + 0x18)
+    })
 }
 struct Art {
     revision: u64,
@@ -382,7 +492,7 @@ struct Art {
     custom_logo_uploaded: Option<u64>,
     source_media: u32,
     flags: u32,
-    tile: Tile,
+    tiles: [Option<Tile>; 2],
 }
 impl Art {
     fn logo_kind(&self) -> usize {
@@ -414,25 +524,7 @@ static ART: Mutex<Art> = Mutex::new(Art {
     custom_logo_uploaded: None,
     source_media: 0,
     flags: 0,
-    tile: Tile {
-        rect: Rect {
-            x: 0.,
-            y: 0.,
-            w: 0.,
-            h: 0.,
-        },
-        clip: Rect {
-            x: 0.,
-            y: 0.,
-            w: 0.,
-            h: 0.,
-        },
-        selected: false,
-        visible: false,
-        at: 0,
-        image: 0,
-        context: 0,
-    },
+    tiles: [None, None],
 });
 pub fn publish(runtime: *mut c_void, info: Option<&Info>, flags: u32) {
     let Ok(mut art) = ART.try_lock() else { return };
@@ -561,12 +653,37 @@ pub extern "C" fn draw(o: &Overlay) {
         if HOOK_GATE.load(Ordering::Acquire) == 0 {
             return;
         }
+        let Some(s) = crate::SERVICES::get() else {
+            return;
+        };
         let Ok(mut art) = ART.try_lock() else { return };
-        if art.flags & (WHEEL | PAUSED) != WHEEL
-            || !art.tile.visible
-            || art.tile.at == 0
-            || now().saturating_sub(art.tile.at) > 200_000_000
-        {
+        if art.flags & (WHEEL | PAUSED) != WHEEL {
+            return;
+        }
+        // Re-measure live scroll geometry and visibility on every render frame
+        // so the logo glides smoothly with the carousel across station switches
+        // and never disappears between layout hooks.
+        let mut live_tiles = [None; 2];
+        let mut any_visible = false;
+        let mut changed = false;
+        for (dst, cached) in live_tiles.iter_mut().zip(art.tiles.iter_mut()) {
+            if let Some(prev) = *cached {
+                if let Some(fresh) = remeasure_tile(s, prev) {
+                    *cached = Some(fresh);
+                    if fresh.visible {
+                        *dst = Some(fresh);
+                        any_visible = true;
+                    }
+                } else {
+                    *cached = None;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            store_tile_atoms(&art.tiles);
+        }
+        if !any_visible {
             return;
         }
         let mut w = 0;
@@ -587,29 +704,35 @@ pub extern "C" fn draw(o: &Overlay) {
                     ) != 0;
                 art.uploaded = Some(art.revision);
             }
-            let r = art.tile.rect;
-            let c = art.tile.clip;
-            (o.push_clip)(
-                o.ctx,
-                c.x * o.width,
-                c.y * o.height,
-                c.w * o.width,
-                c.h * o.height,
-            );
-            (o.image_draw_memory)(
-                o.ctx,
-                art.image_key(),
-                r.x * o.width,
-                r.y * o.height,
-                r.w * o.width,
-                r.h * o.height,
-                1.,
-                1.,
-                1.,
-                1.,
-                0,
-            );
-            (o.pop_clip)(o.ctx);
+            let key = art.image_key();
+            for t in live_tiles.into_iter().flatten() {
+                let r = t.rect;
+                let c = t.clip;
+                if r.x + r.w <= c.x || r.x >= c.x + c.w {
+                    continue;
+                }
+                (o.push_clip)(
+                    o.ctx,
+                    c.x * o.width,
+                    c.y * o.height,
+                    c.w * o.width,
+                    c.h * o.height,
+                );
+                (o.image_draw_memory)(
+                    o.ctx,
+                    key,
+                    r.x * o.width,
+                    r.y * o.height,
+                    r.w * o.width,
+                    r.h * o.height,
+                    1.,
+                    1.,
+                    1.,
+                    1.,
+                    0,
+                );
+                (o.pop_clip)(o.ctx);
+            }
         }
     });
 }
@@ -633,7 +756,7 @@ mod tests {
             custom_logo_uploaded: Some(0),
             source_media: 0,
             flags: on,
-            tile: Tile::default(),
+            tiles: [None, None],
         };
         assert_eq!(art.image_key(), COVER_KEY);
         for flags in [on & !POWERED, on & !SELECTED, on & !VALID, 0] {
@@ -753,6 +876,87 @@ mod tests {
         make(2206, TEXT, NAMES[0]);
         REGISTRY.with(|r| *r.borrow_mut() = None);
         assert_eq!(fields(&s, context, slots, count), None);
+    }
+
+    #[test]
+    fn remeasure_tracks_live_carousel_scroll_and_supports_wraparound_twin_cell() {
+        let s = registry_services();
+        let context = 0x910000000;
+        let slots = context + 0x10000;
+        let count = 16;
+        put(slots, &vec![0; count * 8]);
+        let make = |index: usize, class: usize, name: u32| {
+            let w = context + 0x20000 + index * 0x400;
+            put(w, &[0; 0x220]);
+            word(slots + index * 8, w);
+            word(w, s.host.base + class);
+            number(w + 0x80, SCREEN);
+            number(w + 0x130, index as u32);
+            number(w + 0x134, name);
+            put(w + 0x155, &[1]);
+            w
+        };
+        for (i, n) in NAMES.iter().enumerate() {
+            make(i, TEXT, *n);
+        }
+        let list = make(3, LIST, 0x01d5b133);
+        let viewport = make(4, 0x6311690, 0x36f95c45);
+        let cell_a = make(5, 0x6310470, 1);
+        let content_a = make(6, 0x6310470, 0x9b7884f6);
+        let image_a = make(7, IMAGE, 0xfdfa48e7);
+        let cell_b = make(8, 0x6310470, 2);
+        let content_b = make(9, 0x6310470, 0x9b7884f6);
+        let image_b = make(10, IMAGE, 0xfdfa48e7);
+        put(context + 0x18 + 0x155, &[1]);
+        word(viewport + 0x70, context + 0x18);
+        word(list + 0x70, viewport);
+        word(cell_a + 0x70, list);
+        word(content_a + 0x70, cell_a);
+        word(image_a + 0x70, content_a);
+        word(cell_b + 0x70, list);
+        word(content_b + 0x70, cell_b);
+        word(image_b + 0x70, content_b);
+        number(list + 0x1c4, 25);
+        rect(context + 0x18, 0., 0., 3840., 2160.);
+        rect(viewport, 1308., 64., 1224., 232.);
+        rect(list, 1060., 64., 6184., 232.);
+        rect(content_a, 2060., 72., 216., 216.);
+        rect(content_b, 2060. - 23. * 248., 72., 216., 216.);
+
+        REGISTRY.with(|r| *r.borrow_mut() = None);
+        assert!(fields(&s, context, slots, count).is_some());
+        // Both primary and wraparound twin cells in distinct containers are accepted.
+        let found = REGISTRY.with(|r| discover_tiles(&s, r.borrow().as_ref().unwrap())).unwrap();
+        assert!(found[0].is_some() && found[1].is_some());
+        assert_eq!(selected(&s, context), Some(true));
+
+        // Live remeasure tracks smooth list scrolling without re-running layout().
+        rect(list, 812., 64., 6184., 232.);
+        let moved = remeasure_tile(&s, found[0].unwrap()).unwrap();
+        assert!(!moved.selected);
+        assert!(moved.visible);
+        assert!((moved.rect.x * 3840. - (2060. + 812. - 1308.)).abs() < 0.01);
+
+        // Hiding an ancestor hides the remeasured tile immediately.
+        put(viewport + 0x155, &[0]);
+        assert!(!remeasure_tile(&s, moved).unwrap().visible);
+        put(viewport + 0x155, &[1]);
+
+        // Rebinding the image to stock art invalidates the cached tile.
+        word(image_a + 0x178, 99);
+        assert!(remeasure_tile(&s, moved).is_none());
+        word(image_a + 0x178, 0);
+
+        // Three empty cells still fail closed as ambiguous.
+        let cell_c = make(11, 0x6310470, 3);
+        let content_c = make(12, 0x6310470, 0x9b7884f6);
+        let image_c = make(13, IMAGE, 0xfdfa48e7);
+        word(cell_c + 0x70, list);
+        word(content_c + 0x70, cell_c);
+        word(image_c + 0x70, content_c);
+        REGISTRY.with(|r| *r.borrow_mut() = None);
+        assert!(fields(&s, context, slots, count).is_some());
+        assert_eq!(selected(&s, context), None);
     }
 
     #[test]
