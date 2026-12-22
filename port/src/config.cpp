@@ -243,6 +243,10 @@ Config parse_config(const std::string& text)
         else if (key == "SPOTIFY_BOOST") c.spotify_boost = static_cast<float>(std::atof(value.c_str()));
         else if (key == "APPLE_MUSIC_BOOST") c.apple_music_boost = static_cast<float>(std::atof(value.c_str()));
         else if (key == "APPLE_MUSIC_LAUNCH") c.apple_music_launch = std::atoi(value.c_str()) != 0;
+        else if (key == "LOCAL_MUSIC") c.local_music = std::atoi(value.c_str()) != 0;
+        else if (key == "YOUTUBE") c.youtube = std::atoi(value.c_str()) != 0;
+        else if (key == "PLEX") c.plex = std::atoi(value.c_str()) != 0;
+        else if (key == "SUBSONIC") c.subsonic = std::atoi(value.c_str()) != 0;
         else if (key == "TIDAL") c.tidal = std::atoi(value.c_str()) != 0;
         else if (key == "TIDAL_LAUNCH") c.tidal_launch = std::atoi(value.c_str()) != 0;
         else if (key == "HIDE_UNINSTALLED") c.hide_uninstalled = std::atoi(value.c_str()) != 0;

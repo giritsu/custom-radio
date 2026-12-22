@@ -94,6 +94,8 @@ struct Config {
     bool spatial_sound = true;
     bool game_sound = true;
     float car_muffle = 0.5f;
+    bool local_music = true;
+    bool youtube = true;
     bool yt_auto_download = true, yt_auto_update = true;
     int yt_cache_mb = 2048;
     int yt_preload = 0;
@@ -106,6 +108,8 @@ struct Config {
     bool apple_music_launch = true;
     bool tidal = true;
     bool tidal_launch = true;
+    bool plex = true;
+    bool subsonic = true;
     bool hide_uninstalled = true;
     bool logging = false;
     float spotify_boost = 0.0f;

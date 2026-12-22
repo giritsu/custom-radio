@@ -25,6 +25,16 @@ struct Placement {
     const char* wheel_key=nullptr;
 };
 constexpr Placement settings_order[]={
+    {"local_music",sources_tab,"Platforms","Local Music"},
+    {"youtube",sources_tab,"Platforms","YouTube / SoundCloud"},
+    {"spotify",sources_tab,"Platforms","Spotify"},
+    {"apple_music",sources_tab,"Platforms","Apple Music"},
+    {"tidal",sources_tab,"Platforms","TIDAL"},
+    {"plex",sources_tab,"Platforms","Plex"},
+    {"subsonic",sources_tab,"Platforms","Subsonic"},
+    {"hide_uninstalled",sources_tab,"Options","Hide uninstalled players"},
+    {"remember_position",sources_tab,"Options","Remember song position"},
+
     {"controls_preset",controls_tab,preset_section,"Controls preset"},
 
     {"pad_wheel_next_track",controls_tab,wheel_section,"Next song"},
@@ -256,12 +266,16 @@ void NativePane::refresh(){
                     paragraph("Turn on Spotify in Sources.");
                 else if(key.starts_with("spotify_") && upper(value("spotify_player"))=="BROWSER")
                     paragraph("Set Player to Automatic or Desktop app.");
+                else if(key.starts_with("youtube_") && value("youtube")!="1")
+                    paragraph("Turn on YouTube / SoundCloud in Sources.");
                 else if(key.starts_with("youtube_preload") && std::atoi(value("youtube_cache_mb").c_str())<=0)
                     paragraph("Turn on the cache first: set Cache size above 0.");
                 else if(key=="youtube_preload_songs")
                     paragraph("Set Preload to Songs first.");
                 else if(key=="youtube_preload_mb")
                     paragraph("Set Preload to Size first.");
+                else if(key=="tidal_launch" && value("tidal")!="1")
+                    paragraph("Turn on TIDAL in Sources.");
                 else if(key.starts_with("apple_music_") && value("apple_music")!="1")
                     paragraph("Turn on Apple Music in Sources.");
                 else if(key.starts_with("apple_music_") && upper(value("apple_music_player"))=="BROWSER")

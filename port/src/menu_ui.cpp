@@ -306,10 +306,13 @@ bool Menu::show_field(const Field &f, Tier tier) const {
         if (f.key == "apple_music_boost") return audio_path() == AudioPath::game && upper(get("apple_music_player")) != "BROWSER"
             && !opened_without_apple_capture;
     }
+    if (f.key == "tidal_launch") return get("tidal") == "1";
     if (f.key == "pad_wheel_vol_up" || f.key == "pad_wheel_vol_down" || f.key == "volume_step")
         return get("wheel_volume") == "1";
     if (f.key == "key_toggle" || f.key == "pad_toggle") return upper(get("mode")) != "RADIO_OFF";
+    if (f.key == "youtube_cache_mb") return get("youtube") == "1";
     if (f.key.starts_with("youtube_preload")) {
+        if (get("youtube") != "1") return false;
         if (std::atoi(get("youtube_cache_mb").c_str()) <= 0) return false;
         if (f.key == "youtube_preload_songs") return upper(get("youtube_preload")) == "SONGS";
         if (f.key == "youtube_preload_mb") return upper(get("youtube_preload")) == "SIZE";

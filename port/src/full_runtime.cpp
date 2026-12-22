@@ -221,7 +221,18 @@ struct Runtime {
     unsigned cached_np_seq = ~0u;
     NowPlaying cached_np{};
     std::string cached_np_key;
+    enum class SlotKind : uint8_t {
+        none = 0,
+        local,
+        spotify,
+        apple,
+        tidal,
+        youtube,
+        plex,
+        subsonic,
+    };
     int cached_source_station = -2;
+    bool cached_source_visible = false;
     std::string cached_lyric;
     bool cached_lyric_synced = false;
     bool station_name_synced = false;
@@ -234,6 +245,8 @@ struct Runtime {
     uint64_t last_youtube_check = 0, last_save = 0, last_remember_pos = 0;
     uint64_t youtube_txt_mtime = 0;
     std::array<std::string, RadioEngine::kMaxStations> ids{};
+    std::array<SlotKind, RadioEngine::kMaxStations> slot_kinds{};
+    std::array<bool, RadioEngine::kMaxStations> slot_removed{};
     std::vector<std::string> known_youtube;
     std::array<int, 64> plex_slots{}, subsonic_slots{};
     std::string plex_scope, subsonic_scope, saved_id, saved_name, pending_id;
@@ -242,7 +255,14 @@ struct Runtime {
     int saved_index = -1;
     bool last_custom = false;
     std::vector<fm::Station> startup_links;
+    std::vector<std::string> startup_youtube_urls;
     std::vector<int> youtube_slots;
+    PlexSetup startup_plex;
+    SubsonicConfig startup_subsonic;
+    std::vector<SubsonicSource> startup_subsonic_wanted;
+    bool youtube_started = false;
+    bool plex_started = false;
+    bool subsonic_started = false;
     std::unordered_map<int, std::vector<YtTrack>> tracks;
     std::unordered_map<std::string, std::string> youtube_status;
     std::unordered_map<std::string, uint64_t> youtube_ticket;
@@ -279,12 +299,35 @@ struct Runtime {
     {
         return g_engine.station_count() < std::min<size_t>(RadioEngine::kMaxStations, ids.size());
     }
-    int add_source(fm::Station station, std::string id)
+    bool slot_wanted(int index) const
+    {
+        if (index < 0 || index >= static_cast<int>(slot_kinds.size()) || slot_removed[index]) return false;
+        switch (slot_kinds[index]) {
+            case SlotKind::local: return g_cfg.local_music;
+            case SlotKind::spotify: return g_cfg.spotify && (!g_cfg.hide_uninstalled || streaming_app_installed(1));
+            case SlotKind::apple: return g_cfg.apple_music;
+            case SlotKind::tidal: return g_cfg.tidal && (!g_cfg.hide_uninstalled || streaming_app_installed(3));
+            case SlotKind::youtube: return g_cfg.youtube;
+            case SlotKind::plex: return g_cfg.plex;
+            case SlotKind::subsonic: return g_cfg.subsonic;
+            case SlotKind::none: return false;
+        }
+        return false;
+    }
+    int add_source(fm::Station station, std::string id, SlotKind kind)
     {
         const int index = g_engine.add_station(std::move(station));
-        if (index >= 0 && index < static_cast<int>(ids.size())) ids[index] = std::move(id);
+        if (index >= 0 && index < static_cast<int>(ids.size())) {
+            ids[index] = std::move(id);
+            slot_kinds[index] = kind;
+            slot_removed[index] = false;
+            g_engine.set_station_off(index, !slot_wanted(index));
+        }
         return index;
     }
+    void start_youtube_if_needed();
+    void start_plex_if_needed();
+    void start_subsonic_if_needed();
     void remember(int index, bool request = false);
     void remember_position(bool now);
     void load_state();
@@ -306,7 +349,7 @@ struct Runtime {
     void install_game_audio();
     float native_track_seconds(std::uint64_t hash, std::uint32_t station) const;
     float native_track_left(std::uint32_t station) const;
-    void sync_media();
+    void sync_sources(bool bootstrap_providers = true);
     void manage_movie_sources();
     void construct_menu();
     void refresh_menu();
@@ -844,43 +887,47 @@ void Runtime::build_sources()
     std::vector<std::wstring> files = music.scan(local);
     stations.push_back({L"Local Music", "", false, 0});
     ids[0] = "local";
+    slot_kinds[0] = SlotKind::local;
     auto add_app = [&](const wchar_t* name, int media) {
         if (!has_room()) return;
         stations.push_back({name, "", false, media});
-        ids[stations.size() - 1] = media == 1 ? "spotify" : media == 2 ? "apple" : "tidal";
+        const size_t slot = stations.size() - 1;
+        ids[slot] = media == 1 ? "spotify" : media == 2 ? "apple" : "tidal";
+        slot_kinds[slot] = media == 1 ? SlotKind::spotify : media == 2 ? SlotKind::apple : SlotKind::tidal;
     };
     const bool spotify = g_cfg.spotify && (!g_cfg.hide_uninstalled || streaming_app_installed(1));
-    const bool apple = g_cfg.apple_music;
     const bool tidal = g_cfg.tidal && (!g_cfg.hide_uninstalled || streaming_app_installed(3));
     // Register all three media app slots up front so toggling them live in the F2
-    // menu works immediately without requiring a game restart; sync_media() hides off slots.
+    // menu works immediately without requiring a game restart; sync_sources() hides off slots.
     add_app(L"Spotify", 1);
     add_app(L"Apple Music", 2);
     add_app(L"TIDAL", 3);
     startup_links = links_sources().load_links();
-    std::vector<std::string> youtube_urls;
+    startup_youtube_urls.clear();
     for (auto station : startup_links) {
         std::string key = native::youtube_key(station.url);
         if (!has_room()) {
             youtube_status.emplace(key, "No free slot");
             continue;
         }
-        if (station.name.empty()) station.name = platform::widen("YouTube " + std::to_string(youtube_urls.size() + 1));
+        if (station.name.empty()) station.name = platform::widen("YouTube " + std::to_string(startup_youtube_urls.size() + 1));
         yt_cache_init(data_root, g_cfg.yt_cache_mb);
-        youtube_slots.push_back(static_cast<int>(stations.size()));
-        youtube_urls.push_back(station.url);
+        const size_t slot = stations.size();
+        youtube_slots.push_back(static_cast<int>(slot));
+        startup_youtube_urls.push_back(station.url);
         stations.push_back(std::move(station));
-        ids[stations.size() - 1] = opaque_id("yt:", key);
+        ids[slot] = opaque_id("yt:", key);
+        slot_kinds[slot] = SlotKind::youtube;
         known_youtube.push_back(key);
-        youtube_status.emplace(key, "Checking");
+        youtube_status.emplace(key, g_cfg.youtube ? "Checking" : "Disabled");
     }
-    auto p = links_sources().plex();
-    p.config.dir = data_root;
-    if (p.on()) {
-        p.config.server = normalized_server(p.config.server);
-        plex_scope = opaque_id("plex:", p.config.server) + ":";
+    startup_plex = links_sources().plex();
+    startup_plex.config.dir = data_root;
+    if (startup_plex.on()) {
+        startup_plex.config.server = normalized_server(startup_plex.config.server);
+        plex_scope = opaque_id("plex:", startup_plex.config.server) + ":";
         size_t i = 0;
-        for (const std::string& name : p.sources) {
+        for (const std::string& name : startup_plex.sources) {
             if (i++ >= plex_slots.size() || name == "*" || !has_room()) continue;
             fm::Station s;
             s.name = platform::widen(lower_name(name) == "library" ? std::string("Plex Library") : name);
@@ -890,15 +937,16 @@ void Runtime::build_sources()
             const size_t slot = stations.size() - 1;
             plex_slots[i - 1] = static_cast<int>(slot);
             ids[slot].clear();
+            slot_kinds[slot] = SlotKind::plex;
         }
     }
-    auto sub = links_sources().load_subsonic();
-    sub.dir = data_root;
-    const auto wanted = subsonic_sources(sub);
-    if (sub.on()) {
-        subsonic_scope = opaque_id("subsonic:", normalized_server(sub.server)) + ":";
+    startup_subsonic = links_sources().load_subsonic();
+    startup_subsonic.dir = data_root;
+    startup_subsonic_wanted = subsonic_sources(startup_subsonic);
+    if (startup_subsonic.on()) {
+        subsonic_scope = opaque_id("subsonic:", normalized_server(startup_subsonic.server)) + ":";
         size_t i = 0;
-        for (const auto& wanted_source : wanted) {
+        for (const auto& wanted_source : startup_subsonic_wanted) {
             if (i++ >= subsonic_slots.size() || wanted_source.kind == SubsonicSource::all_playlists || !has_room()) continue;
             fm::Station s;
             s.name = platform::widen(wanted_source.name);
@@ -908,16 +956,13 @@ void Runtime::build_sources()
             const size_t slot = stations.size() - 1;
             subsonic_slots[i - 1] = static_cast<int>(slot);
             ids[slot].clear();
+            slot_kinds[slot] = SlotKind::subsonic;
         }
     }
     level_start(&log_line, data_root, {g_cfg.level_songs, g_cfg.level_target, g_cfg.level_album}, files);
     auto slot_enabled = [&](int idx) -> bool {
         if (idx < 0 || idx >= static_cast<int>(stations.size())) return false;
-        const int media = stations[idx].media;
-        if (media == 1) return spotify;
-        if (media == 2) return apple;
-        if (media == 3) return tidal;
-        return true;
+        return slot_wanted(idx);
     };
     int start = std::clamp(g_cfg.start_station, 0, static_cast<int>(stations.size()) - 1);
     if (!saved_id.empty()) {
@@ -930,7 +975,15 @@ void Runtime::build_sources()
     }
     if (saved_index >= 0 && saved_index < static_cast<int>(stations.size()) && saved_id.empty() &&
         (saved_name.empty() || saved_name == platform::narrow(stations[saved_index].name))) start = saved_index;
-    if (!slot_enabled(start)) start = 0;
+    if (!slot_enabled(start)) {
+        start = 0;
+        for (int i = 0; i < static_cast<int>(stations.size()); ++i) {
+            if (slot_enabled(i)) {
+                start = i;
+                break;
+            }
+        }
+    }
     music.start(local, [this](auto paths) {
         level_add_files(paths);
         g_engine.set_files(std::move(paths));
@@ -947,40 +1000,12 @@ void Runtime::build_sources()
     g_engine.set_crossfade_ms(g_cfg.crossfade_ms);
     g_engine.set_eq_preset(g_cfg.eq_preset);
     engine_ready = true;
-    sync_media();
-    if (!saved_id.empty() && pending_id.empty()) remember(start);
+    sync_sources(false);
+    if (!saved_id.empty() && pending_id.empty() && slot_wanted(start)) remember(start);
     yt_set_preload(g_cfg.yt_preload, g_cfg.yt_preload_songs, g_cfg.yt_preload_mb);
-    if (!youtube_urls.empty() || !startup_links.empty()) {
-        YtConfig config{platform::path_text(data), g_cfg.yt_auto_download, g_cfg.yt_auto_update, g_cfg.yt_cache_mb};
-        const auto slots = youtube_slots;
-        yt_start(&log_line, config, youtube_urls, [this, slots, youtube_urls](int index, std::vector<YtTrack> list) {
-            if (index < 0 || index >= static_cast<int>(slots.size())) return;
-            std::lock_guard lock(pending_mutex);
-            pending.push_back({List::youtube, slots[index], {}, opaque_id("yt:", native::youtube_key(youtube_urls[index])), native::youtube_key(youtube_urls[index]), youtube_urls[index], std::move(list)});
-        });
-    }
-    if (p.on()) {
-        plex_start(&log_line, p.config, p.sources, [this](int index, std::string name, std::vector<YtTrack> list, std::string key) {
-            List item{List::plex};
-            item.slot = index >= 0 && index < static_cast<int>(plex_slots.size()) ? plex_slots[index] : -1;
-            item.name = std::move(name);
-            item.id = key.empty() ? std::string() : plex_scope + opaque_id("list:", key);
-            item.tracks = std::move(list);
-            std::lock_guard lock(pending_mutex);
-            if (item.slot >= 0 || !item.tracks.empty()) pending.push_back(std::move(item));
-        });
-    }
-    if (sub.on()) {
-        subsonic_start(&log_line, sub, wanted, [this](int index, std::string name, std::vector<YtTrack> list, std::string key) {
-            List item{List::subsonic};
-            item.slot = index >= 0 && index < static_cast<int>(subsonic_slots.size()) ? subsonic_slots[index] : -1;
-            item.name = std::move(name);
-            item.id = key.empty() ? std::string() : subsonic_scope + opaque_id("list:", key);
-            item.tracks = std::move(list);
-            std::lock_guard lock(pending_mutex);
-            if (item.slot >= 0 || !item.tracks.empty()) pending.push_back(std::move(item));
-        });
-    }
+    if (g_cfg.youtube) start_youtube_if_needed();
+    if (g_cfg.plex) start_plex_if_needed();
+    if (g_cfg.subsonic) start_subsonic_if_needed();
     SpotifyConfig preferences;
     preferences.player = g_cfg.spotify_player;
     preferences.launch = g_cfg.spotify_launch;
@@ -994,18 +1019,82 @@ void Runtime::build_sources()
     game_feed_set_boost_db(g_cfg.music_boost);
 }
 
-void Runtime::sync_media()
+void Runtime::start_youtube_if_needed()
+{
+    if (youtube_started) return;
+    std::vector<int> active_slots;
+    std::vector<std::string> active_urls;
+    for (size_t i = 0; i < youtube_slots.size() && i < startup_youtube_urls.size(); ++i) {
+        const int slot = youtube_slots[i];
+        if (slot < 0 || slot >= static_cast<int>(slot_removed.size()) || slot_removed[slot]) continue;
+        active_slots.push_back(slot);
+        active_urls.push_back(startup_youtube_urls[i]);
+        const auto key = native::youtube_key(startup_youtube_urls[i]);
+        youtube_ticket[key] = ++next_ticket;
+        youtube_status[key] = "Checking";
+    }
+    if (active_urls.empty()) return;
+    youtube_started = true;
+    YtConfig config{platform::path_text(data), g_cfg.yt_auto_download, g_cfg.yt_auto_update, g_cfg.yt_cache_mb};
+    yt_start(&log_line, config, active_urls, [this, active_slots, active_urls](int index, std::vector<YtTrack> list) {
+        if (index < 0 || index >= static_cast<int>(active_slots.size())) return;
+        std::lock_guard lock(pending_mutex);
+        pending.push_back({List::youtube, active_slots[index], {}, opaque_id("yt:", native::youtube_key(active_urls[index])), native::youtube_key(active_urls[index]), active_urls[index], std::move(list)});
+    });
+}
+
+void Runtime::start_plex_if_needed()
+{
+    if (plex_started || !startup_plex.on()) return;
+    plex_started = true;
+    plex_start(&log_line, startup_plex.config, startup_plex.sources, [this](int index, std::string name, std::vector<YtTrack> list, std::string key) {
+        List item{List::plex};
+        item.slot = index >= 0 && index < static_cast<int>(plex_slots.size()) ? plex_slots[index] : -1;
+        item.name = std::move(name);
+        item.id = key.empty() ? std::string() : plex_scope + opaque_id("list:", key);
+        item.tracks = std::move(list);
+        std::lock_guard lock(pending_mutex);
+        if (item.slot >= 0 || !item.tracks.empty()) pending.push_back(std::move(item));
+    });
+}
+
+void Runtime::start_subsonic_if_needed()
+{
+    if (subsonic_started || !startup_subsonic.on()) return;
+    subsonic_started = true;
+    subsonic_start(&log_line, startup_subsonic, startup_subsonic_wanted, [this](int index, std::string name, std::vector<YtTrack> list, std::string key) {
+        List item{List::subsonic};
+        item.slot = index >= 0 && index < static_cast<int>(subsonic_slots.size()) ? subsonic_slots[index] : -1;
+        item.name = std::move(name);
+        item.id = key.empty() ? std::string() : subsonic_scope + opaque_id("list:", key);
+        item.tracks = std::move(list);
+        std::lock_guard lock(pending_mutex);
+        if (item.slot >= 0 || !item.tracks.empty()) pending.push_back(std::move(item));
+    });
+}
+
+void Runtime::sync_sources(bool bootstrap_providers)
 {
     const bool want_spotify = g_cfg.spotify && (!g_cfg.hide_uninstalled || streaming_app_installed(1));
     const bool want_apple = g_cfg.apple_music;
     const bool want_tidal = g_cfg.tidal && (!g_cfg.hide_uninstalled || streaming_app_installed(3));
     spotify_set_available(want_spotify, want_apple, want_tidal);
-    for (size_t index = 0; index < ids.size(); ++index) {
-        const auto& id = ids[index];
-        if (id != "spotify" && id != "apple" && id != "tidal") continue;
-        const bool wanted = id == "spotify" ? want_spotify : id == "apple" ? want_apple : want_tidal;
-        g_engine.set_station_off(static_cast<int>(index), !wanted);
+    const int before = g_engine.station_index();
+    const int total = std::min<int>(static_cast<int>(g_engine.station_count()), static_cast<int>(slot_kinds.size()));
+    for (int index = 0; index < total; ++index) {
+        if (slot_kinds[index] == SlotKind::none) continue;
+        g_engine.set_station_off(index, !slot_wanted(index));
     }
+    if (bootstrap_providers) {
+        if (g_cfg.youtube) {
+            start_youtube_if_needed();
+            reconcile_youtube();
+        }
+        if (g_cfg.plex) start_plex_if_needed();
+        if (g_cfg.subsonic) start_subsonic_if_needed();
+    }
+    const int after = g_engine.station_index();
+    if (after != before && after >= 0 && !g_engine.station_off(after)) remember(after);
 }
 
 void Runtime::accept_lists()
@@ -1031,7 +1120,7 @@ void Runtime::accept_lists()
                     station.name = platform::widen(item.name.empty() ? std::string("YouTube") : item.name);
                     station.url = item.url;
                     station.youtube = !menu::youtube_identity(item.url).empty();
-                    item.slot = add_source(std::move(station), item.id);
+                    item.slot = add_source(std::move(station), item.id, SlotKind::youtube);
                     youtube_status[key] = item.slot >= 0 ? "Ready" : "No free slot";
                 } else {
                     youtube_status[key] = "No free slot";
@@ -1044,7 +1133,8 @@ void Runtime::accept_lists()
             station.name = platform::widen(item.name.empty() ? std::string("Playlist") : item.name);
             station.url = (item.kind == List::plex ? "plex:" : "subsonic:") + item.name;
             station.youtube = true;
-            item.slot = add_source(std::move(station), item.id);
+            item.slot = add_source(std::move(station), item.id,
+                                   item.kind == List::plex ? SlotKind::plex : SlotKind::subsonic);
         }
         if (item.slot < 0 || item.slot >= static_cast<int>(ids.size())) continue;
         if (g_cfg.remember_position && !resume_song.empty() && !item.id.empty() &&
@@ -1057,8 +1147,7 @@ void Runtime::accept_lists()
         g_engine.set_tracks(item.slot, std::move(item.tracks));
         if (!item.id.empty()) {
             ids[item.slot] = item.id;
-            if (pending_id == item.id) {
-                g_engine.select_station(item.slot);
+            if (pending_id == item.id && g_engine.select_station(item.slot)) {
                 remember(item.slot);
             }
         }
@@ -1230,13 +1319,14 @@ void Runtime::publish(const sr_state& state)
         custom_logo_synced = true;
     }
     const int current_engine_station = g_engine.station_index();
+    const bool current_station_visible = current_engine_station >= 0 && !g_engine.station_off(current_engine_station);
     std::lock_guard lock(info_mutex);
     if (title_changed) {
         copy_text(info.title, cached_np.title);
         copy_text(info.artist, cached_np.artist);
     }
     uint32_t source_media = 0;
-    if (current_engine_station >= 0 && current_engine_station < static_cast<int>(ids.size())) {
+    if (current_station_visible && current_engine_station < static_cast<int>(ids.size())) {
         const auto& id = ids[current_engine_station];
         if (id == "spotify") source_media = 1;
         else if (id == "apple") source_media = 2;
@@ -1248,14 +1338,15 @@ void Runtime::publish(const sr_state& state)
     playback.active = direct_listening ? 1u : 0u;
     playback.playing = audible ? 1u : 0u;
     playback.paused = (custom_selected && !audible) ? 1u : 0u;
-    playback.source_index = current_engine_station >= 0
+    playback.source_index = current_station_visible
         ? static_cast<uint32_t>(std::max(0, g_engine.visible_pos(current_engine_station))) + 1u : 0u;
     playback.source_count = static_cast<uint32_t>(std::max(0, g_engine.visible_count()));
     if (station_changed) copy_text(playback.station, station_name);
     if (logo_changed) copy_text(playback.custom_logo, custom_logo);
-    if (current_engine_station != cached_source_station) {
+    if (current_engine_station != cached_source_station || current_station_visible != cached_source_visible) {
         cached_source_station = current_engine_station;
-        if (current_engine_station >= 0) {
+        cached_source_visible = current_station_visible;
+        if (current_station_visible) {
             const auto wide_source = g_engine.station_name(current_engine_station);
             const std::string source_name = platform::narrow(wide_source);
             copy_text(playback.source, source_name);
@@ -1421,10 +1512,12 @@ void Runtime::construct_menu()
     menu_options.source_hooks.can_add_source = [this] { return can_add(); };
     menu_options.source_hooks.links_changed = [this] { reconcile_youtube(); };
     menu_options.source_hooks.link_status = [this](const std::string& url) {
+        if (!g_cfg.youtube) return std::string("Disabled");
         const auto found = youtube_status.find(native::youtube_key(url));
         return found != youtube_status.end() ? found->second : std::string("Checking");
     };
     menu_options.source_hooks.retry_link = [this](const fm::Station& station) {
+        if (!g_cfg.youtube) return std::string("Turn on YouTube / SoundCloud in Sources first.");
         queue_youtube(station, true);
         return std::string("Checking the link again.");
     };
@@ -1460,7 +1553,9 @@ void Runtime::apply(const menu::Field& field)
             install_game_audio();
         }
     }
-    if (field.key == "spotify" || field.key == "apple_music" || field.key == "tidal" || field.key == "hide_uninstalled") sync_media();
+    if (field.key == "local_music" || field.key == "youtube" || field.key == "spotify" ||
+        field.key == "apple_music" || field.key == "tidal" || field.key == "plex" ||
+        field.key == "subsonic" || field.key == "hide_uninstalled") sync_sources();
     if (field.key == "remember_position" && g_cfg.remember_position) remember_position(true);
     if (field.key == "logging") {
         g_logging_enabled.store(g_cfg.logging, std::memory_order_release);
@@ -1501,9 +1596,11 @@ void Runtime::take_input(const input::Frame& frame, uint32_t flags)
 
 void Runtime::queue_youtube(const fm::Station& station, bool retry)
 {
+    if (!g_cfg.youtube) return;
     const auto key = native::youtube_key(station.url);
     if (youtube_ticket.count(key)) return;
     if (!yt_started()) {
+        youtube_started = true;
         yt_start(&log_line, {platform::path_text(data), g_cfg.yt_auto_download, g_cfg.yt_auto_update, g_cfg.yt_cache_mb}, {}, [](int, std::vector<YtTrack>) {});
     }
     youtube_ticket[key] = ++next_ticket;
@@ -1533,6 +1630,7 @@ void Runtime::reconcile_youtube()
         const auto found = std::find(ids.begin(), ids.end(), id);
         if (found != ids.end()) {
             const int index = static_cast<int>(std::distance(ids.begin(), found));
+            slot_removed[index] = true;
             g_engine.set_station_off(index, true);
             log_line("youtube: '%s' was taken out of youtube.txt, so it's off Custom",
                      platform::narrow(g_engine.station_name(index)).c_str());
@@ -1545,13 +1643,20 @@ void Runtime::reconcile_youtube()
         const auto id = opaque_id("yt:", key);
         if (auto found = std::find(ids.begin(), ids.end(), id); found != ids.end()) {
             const int index = static_cast<int>(std::distance(ids.begin(), found));
-            g_engine.set_station_off(index, false);
+            slot_removed[index] = false;
+            g_engine.set_station_off(index, !g_cfg.youtube);
             const auto tit = tracks.find(index);
             if (tit != tracks.end() && !tit->second.empty()) {
                 youtube_status[key] = "Ready";
+            } else if (!g_cfg.youtube) {
+                youtube_status[key] = "Disabled";
             } else if (!youtube_ticket.count(key)) {
                 queue_youtube(station, true);
             }
+            continue;
+        }
+        if (!g_cfg.youtube) {
+            youtube_status[key] = "Disabled";
             continue;
         }
         if (can_add()) queue_youtube(station);

@@ -686,6 +686,7 @@ void RadioEngine::set_station_off(int i, bool off)
     if (i < 0 || i >= count()) return;
     off_[i] = off;
     if (off && station_.load() == i && visible_count() > 0) next_station();
+    else if (!off && station_off(station_.load())) select_station(i);
 }
 
 int RadioEngine::visible_count() const
@@ -766,7 +767,11 @@ TrackListSnapshot RadioEngine::track_list() const
     const int st = station_.load();
     snap.station = st;
     snap.current_index = cur_track_index_.load(std::memory_order_relaxed);
-    if (st < 0 || st >= count()) return snap;
+    if (st < 0 || st >= count() || station_off(st)) {
+        snap.station = -1;
+        snap.current_index = -1;
+        return snap;
+    }
     if (is_spotify(st)) {
         snap.media_app = true;
         return snap;
@@ -958,6 +963,7 @@ void RadioEngine::worker()
 
     unsigned spot_song = 0;
     int spot_media = 0;
+    bool all_off_announced = false;
     Leveler lev;
     EqProcessor eq;
     CrossfadeMixer xfade;
@@ -1005,6 +1011,45 @@ void RadioEngine::worker()
         // Spotify plays its own audio: the engine only steers it and reports its song.
         const int gen = station_gen_.load();
         const int st = station_.load();
+        if (station_off(st)) {
+            if (visible_count() > 0) {
+                next_station();
+                continue;
+            }
+            spotify_set_playing(false);
+            spotify_set_active(0);
+            spotcap_set(false, 0.0f);
+            game_feed_set_live(false);
+            if (src) {
+                remember();
+                xfade.clear();
+                src.reset();
+                cur_track_index_.store(-1, std::memory_order_relaxed);
+                flush_output(out);
+                src_gen = src_station = -1;
+                order_station = -1;
+                tracks.reset();
+            }
+            if (was_playing) {
+                out.pause();
+                was_playing = false;
+            }
+            if (!all_off_announced) {
+                all_off_announced = true;
+                spot_song = 0;
+                publish_title("No sources enabled", "No sources enabled", "Enable a source in F2 > Sources");
+                np_len_ = 0;
+                np_pos_ = 0;
+                seek_ms_ = 0;
+            }
+            platform::sleep_ms(50);
+            continue;
+        }
+        if (all_off_announced) {
+            all_off_announced = false;
+            spot_song = 0;
+            publish_title("", "", "");
+        }
         const bool spot = is_spotify(st);
         {
             const auto now = std::chrono::steady_clock::now();
