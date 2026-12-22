@@ -1,9 +1,12 @@
-//! Native PengVIn after-hooks for the title's station pickers (world genre mix).
-use crate::{Services, backend, services::LIFETIME};
+//! Native PengVIn hooks for the title's station pickers (world genre mix).
+use crate::{Services, backend, services, title::HOOK_GATE};
 use pengvin_mod::hooks::{Hooks, Regs};
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
+use std::{
+    cell::RefCell,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
+    },
 };
 
 const PICK_GENRE_RVA: usize = 0x195f6c0;
@@ -24,6 +27,14 @@ static SHARE: AtomicI32 = AtomicI32::new(0);
 static CAR_SHARE: AtomicI32 = AtomicI32::new(-1);
 static PLACE_SHARE: AtomicI32 = AtomicI32::new(-1);
 static CUSTOM: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_CAR: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_PLACE: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    // Capture volatile Win64 argument `rdx` and return address on entry so
+    // the matching after-hook never reads clobbered post-call registers.
+    static CALLS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -89,26 +100,57 @@ fn share_for(place: bool) -> i32 {
     }
 }
 
+fn fallback_for(place: bool) -> u64 {
+    let primary = if place {
+        FALLBACK_PLACE.load(Ordering::Acquire)
+    } else {
+        FALLBACK_CAR.load(Ordering::Acquire)
+    };
+    if primary != 0 {
+        return primary;
+    }
+    if place {
+        FALLBACK_CAR.load(Ordering::Acquire)
+    } else {
+        FALLBACK_PLACE.load(Ordering::Acquire)
+    }
+}
+
+fn record_fallback(place: bool, station: u64) {
+    if place {
+        FALLBACK_PLACE.store(station, Ordering::Release);
+    } else {
+        FALLBACK_CAR.store(station, Ordering::Release);
+    }
+}
+
 fn apply_policy(regs: *mut Regs, who: u64, what: u64, place: bool) {
-    if !HOOKED.load(Ordering::Acquire) || LIFETIME.try_read().is_err() {
+    if !HOOKED.load(Ordering::Acquire) {
         return;
     }
-    let mode = MODE.load(Ordering::Acquire);
-    if mode == MODE_GENRE {
+    let Some(_life) = services::hook_guard() else {
         return;
-    }
-    let custom = CUSTOM.load(Ordering::Relaxed);
-    if custom == 0 {
-        return;
-    }
+    };
+    let custom = CUSTOM.load(Ordering::Acquire);
     let regs = unsafe { &mut *regs };
     let station = regs.rax;
     if station == 0 {
         return;
     }
+    if custom != 0 && station != custom {
+        record_fallback(place, station);
+    }
+    let mode = MODE.load(Ordering::Acquire);
+    if mode == MODE_GENRE || custom == 0 {
+        return;
+    }
     if mode == MODE_NONE {
         if station == custom {
-            regs.rax = 0;
+            // Substitute a real stock station instead of 0 (radio off / silence).
+            let alt = fallback_for(place);
+            if alt != 0 && alt != custom {
+                regs.rax = alt;
+            }
         }
         return;
     }
@@ -117,7 +159,10 @@ fn apply_policy(regs: *mut Regs, who: u64, what: u64, place: bool) {
     }
     let share = share_for(place);
     if station == custom && share <= 0 {
-        regs.rax = 0;
+        let alt = fallback_for(place);
+        if alt != 0 && alt != custom {
+            regs.rax = alt;
+        }
         return;
     }
     if station != custom && share <= 0 {
@@ -127,33 +172,54 @@ fn apply_policy(regs: *mut Regs, who: u64, what: u64, place: bool) {
     let chosen = roll(key, share);
     if station == custom {
         if !chosen {
-            regs.rax = 0;
+            let alt = fallback_for(place);
+            if alt != 0 && alt != custom {
+                regs.rax = alt;
+            }
         }
     } else if chosen {
         regs.rax = custom;
     }
 }
 
-unsafe extern "C" fn after_genre(_user: usize, regs: *mut Regs) {
+unsafe extern "C" fn before_picker(_user: usize, regs: *mut Regs) {
     let args = unsafe { &*regs };
-    apply_policy(regs, args.ret, args.rdx, false);
+    CALLS.with(|calls| {
+        let mut stack = calls.borrow_mut();
+        if stack.len() >= 16 {
+            stack.clear();
+        }
+        stack.push((args.ret, args.rdx));
+    });
+}
+
+fn pop_picker(regs: *mut Regs) -> (u64, u64) {
+    CALLS.with(|calls| calls.borrow_mut().pop()).unwrap_or_else(|| {
+        let args = unsafe { &*regs };
+        (args.ret, 0)
+    })
+}
+
+unsafe extern "C" fn after_genre(_user: usize, regs: *mut Regs) {
+    let (who, what) = pop_picker(regs);
+    apply_policy(regs, who, what, false);
 }
 
 unsafe extern "C" fn after_list(_user: usize, regs: *mut Regs) {
-    let args = unsafe { &*regs };
-    apply_policy(regs, args.ret, args.rdx, true);
+    let (who, what) = pop_picker(regs);
+    apply_policy(regs, who, what, true);
 }
 
 unsafe extern "C" fn after_hash(_user: usize, regs: *mut Regs) {
-    let args = unsafe { &*regs };
-    if args.rdx as u32 != ANY_STATION_HASH {
+    let (who, what) = pop_picker(regs);
+    if what as u32 != ANY_STATION_HASH {
         return;
     }
-    apply_policy(regs, args.ret, args.rdx, false);
+    apply_policy(regs, who, what, false);
 }
 
-/// Validates all three title picker signatures and installs return-only
-/// after-hooks. A mismatch disables world-mix policy without rejecting the mod.
+/// Validates all three title picker signatures and installs paired entry/return
+/// hooks. A mismatch disables world-mix policy without rejecting the mod.
 pub fn stage(services: &Services, hooks: &Hooks) -> bool {
     if !services.matches(PICK_GENRE_RVA, &PICK_GENRE_BYTES[..5])
         || !services.matches(PICK_LIST_RVA, &PICK_LIST_BYTES[..5])
@@ -169,30 +235,30 @@ pub fn stage(services: &Services, hooks: &Hooks) -> bool {
         hooks.stage_entry(
             base + PICK_GENRE_RVA,
             &PICK_GENRE_BYTES[..5],
-            None,
+            Some(before_picker),
             Some(after_genre),
             0,
-            None,
+            Some(&HOOK_GATE),
         )
     };
     let list = unsafe {
         hooks.stage_entry(
             base + PICK_LIST_RVA,
             &PICK_LIST_BYTES[..5],
-            None,
+            Some(before_picker),
             Some(after_list),
             0,
-            None,
+            Some(&HOOK_GATE),
         )
     };
     let by_hash = unsafe {
         hooks.stage_entry(
             base + BY_HASH_RVA,
             &BY_HASH_BYTES[..5],
-            None,
+            Some(before_picker),
             Some(after_hash),
             0,
-            None,
+            Some(&HOOK_GATE),
         )
     };
     if genre && list && by_hash {
@@ -238,11 +304,66 @@ pub fn sync_playback(runtime: *mut std::ffi::c_void, playback: &backend::Playbac
         },
         Ordering::Release,
     );
-    CUSTOM.store(backend::station(pointer), Ordering::Release);
+    let next_custom = backend::station(pointer);
+    let prev_custom = CUSTOM.swap(next_custom, Ordering::AcqRel);
+    if next_custom != prev_custom {
+        FALLBACK_CAR.store(0, Ordering::Release);
+        FALLBACK_PLACE.store(0, Ordering::Release);
+    }
 }
 
 pub fn shutdown() {
     HOOKED.store(false, Ordering::Release);
     MODE.store(MODE_GENRE, Ordering::Release);
     CUSTOM.store(0, Ordering::Release);
+    FALLBACK_CAR.store(0, Ordering::Release);
+    FALLBACK_PLACE.store(0, Ordering::Release);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn before_picker_preserves_clobbered_rdx_and_substitutes_fallback_station() {
+        HOOKED.store(true, Ordering::Release);
+        MODE.store(MODE_NONE, Ordering::Release);
+        CUSTOM.store(0xCAFE_0001, Ordering::Release);
+        FALLBACK_CAR.store(0, Ordering::Release);
+        FALLBACK_PLACE.store(0, Ordering::Release);
+
+        unsafe {
+            // 1. Observe a stock station so fallback is learned even when rdx is clobbered.
+            let mut stock = Regs::default();
+            stock.ret = 0x1000;
+            stock.rdx = ANY_STATION_HASH as u64;
+            before_picker(0, &mut stock);
+            stock.rdx = 0xDEAD_BEEF; // clobbered by callee
+            stock.rax = 0x570C_0001;
+            after_hash(0, &mut stock);
+            assert_eq!(stock.rax, 0x570C_0001);
+
+            // 2. When Custom is returned in MODE_NONE, substitute the stock fallback (not 0).
+            let mut rejected = Regs::default();
+            rejected.ret = 0x1000;
+            rejected.rdx = ANY_STATION_HASH as u64;
+            before_picker(0, &mut rejected);
+            rejected.rdx = 0x1234_5678; // clobbered by callee
+            rejected.rax = 0xCAFE_0001;
+            after_hash(0, &mut rejected);
+            assert_eq!(rejected.rax, 0x570C_0001);
+
+            // 3. Explicit station hash (not ANY_STATION_HASH) must be untouched.
+            let mut explicit = Regs::default();
+            explicit.ret = 0x1000;
+            explicit.rdx = 0x1122_3344;
+            before_picker(0, &mut explicit);
+            explicit.rdx = ANY_STATION_HASH as u64; // even if clobbered to ANY_STATION_HASH!
+            explicit.rax = 0xCAFE_0001;
+            after_hash(0, &mut explicit);
+            assert_eq!(explicit.rax, 0xCAFE_0001);
+        }
+
+        shutdown();
+    }
 }

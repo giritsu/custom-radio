@@ -123,8 +123,19 @@ Effects ControlRouter::tick(const Frame& frame, const Context& context)
     const bool repeat = (key_edge(g_cfg.key_repeat) || (!repeat_on_hold && pad_edge(g_cfg.pad_repeat))) && ready;
 
     if (shuffle) {
-        g_cfg.shuffle = !g_cfg.shuffle;
-        g_engine.set_shuffle(g_cfg.shuffle);
+        const bool before = g_cfg.shuffle;
+        const bool next_shuffle = !before;
+        if (config_ && menu::field("shuffle")) {
+            const auto error = config_->save_option(
+                *menu::field("shuffle"), before ? "1" : "0", next_shuffle ? "1" : "0");
+            if (!error.empty()) {
+                g_cfg.shuffle = next_shuffle;
+                g_engine.set_shuffle(next_shuffle);
+            }
+        } else {
+            g_cfg.shuffle = next_shuffle;
+            g_engine.set_shuffle(next_shuffle);
+        }
         effects.shuffle_changed = true;
     }
     if (repeat) {

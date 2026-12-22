@@ -12,7 +12,13 @@ use pengvin_mod::{
     hooks::{MemoryApi, NativesApi},
     input::InputApi,
 };
-use std::{ffi::CString, sync::OnceLock};
+use std::{
+    ffi::CString,
+    sync::{
+        OnceLock, RwLockReadGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 #[derive(Clone, Copy)]
 pub struct HostInfo {
@@ -283,9 +289,32 @@ pub mod SERVICES {
     }
 }
 pub static LIFETIME: std::sync::RwLock<()> = std::sync::RwLock::new(());
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+pub fn mark_shutdown() {
+    SHUTDOWN.store(true, Ordering::Release);
+}
+
+/// Acquires a non-blocking read guard on `LIFETIME` only if the mod is still live.
+/// Hooks use this so they can never observe torn-down state during or after `shutdown()`.
+pub fn hook_guard() -> Option<RwLockReadGuard<'static, ()>> {
+    if SHUTDOWN.load(Ordering::Acquire) {
+        return None;
+    }
+    let guard = LIFETIME.try_read().ok()?;
+    if SHUTDOWN.load(Ordering::Acquire) {
+        return None;
+    }
+    Some(guard)
+}
+
 pub fn set(services: Services) {
+    SHUTDOWN.store(false, Ordering::Release);
     let _ = CACHE.set(services);
 }
 pub fn get() -> Option<&'static Services> {
+    if SHUTDOWN.load(Ordering::Acquire) {
+        return None;
+    }
     CACHE.get()
 }

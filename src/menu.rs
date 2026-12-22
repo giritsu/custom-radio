@@ -16,13 +16,14 @@ use pengvin_mod::{
 };
 use std::sync::{
     Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 const MAX_ROWS: usize = 512;
 const MAX_TRACKS: usize = 4096;
-const ROW_FOCUS: u32 = 8;
 const ROW_CHILD: u32 = 4;
+const ROW_FOCUS: u32 = 8;
+const ROW_RECORDING: u32 = 16;
 const KIND_TOGGLE: u32 = 0;
 const KIND_SLIDER: u32 = 1;
 const KIND_ACTION: u32 = 2;
@@ -169,6 +170,7 @@ struct UiState {
     queue_typing: bool,
     queue_query: String,
     queue_selected: usize,
+    last_queue_selected: usize,
     queue_scroll: usize,
     settings_scroll: usize,
     last_settings_tab: i32,
@@ -177,6 +179,7 @@ struct UiState {
     prev_pad: u16,
     slider_drag: Option<ActiveSliderDrag>,
     seek_dragging: bool,
+    seek_target_s: Option<f64>,
     close_hint: String,
 }
 
@@ -210,6 +213,7 @@ static UI: Mutex<UiState> = Mutex::new(UiState {
     queue_typing: false,
     queue_query: String::new(),
     queue_selected: 0,
+    last_queue_selected: 0,
     queue_scroll: 0,
     settings_scroll: 0,
     last_settings_tab: -1,
@@ -218,8 +222,10 @@ static UI: Mutex<UiState> = Mutex::new(UiState {
     prev_pad: 0,
     slider_drag: None,
     seek_dragging: false,
+    seek_target_s: None,
     close_hint: String::new(),
 });
+static QUEUE_VISIBLE_ROWS: AtomicUsize = AtomicUsize::new(9);
 static MOUSE: Mutex<MouseState> = Mutex::new(MouseState {
     x: 0.0,
     y: 0.0,
@@ -285,19 +291,35 @@ pub fn mouse_event(buttons: u8, dx: i32, dy: i32, wheel: i32) -> bool {
     let right_prev = mouse.prev_buttons & 2 != 0;
     mouse.prev_buttons = buttons;
 
-    if mouse.pending.len() < 64 {
-        let (mx, my) = (mouse.x, mouse.y);
-        if left_now && !left_prev && mouse.has_pos {
+    let (mx, my) = (mouse.x, mouse.y);
+    if !left_now && left_prev {
+        // Never drop a LeftUp even when the drag queue is full, or drags stay stuck.
+        if mouse.pending.len() >= 64
+            && matches!(mouse.pending.last(), Some(MouseAction::LeftDrag(_, _)))
+        {
+            mouse.pending.pop();
+        }
+        mouse.pending.push(MouseAction::LeftUp);
+    } else if left_now && !left_prev && mouse.has_pos {
+        if mouse.pending.len() < 64 {
             mouse.pending.push(MouseAction::LeftDown(mx, my));
-        } else if left_now && left_prev && mouse.has_pos {
+        }
+    } else if left_now && left_prev && mouse.has_pos {
+        // Coalesce consecutive drags to the latest cursor position.
+        if let Some(MouseAction::LeftDrag(lx, ly)) = mouse.pending.last_mut() {
+            *lx = mx;
+            *ly = my;
+        } else if mouse.pending.len() < 64 {
             mouse.pending.push(MouseAction::LeftDrag(mx, my));
-        } else if !left_now && left_prev {
-            mouse.pending.push(MouseAction::LeftUp);
         }
-        if right_now && !right_prev {
-            mouse.pending.push(MouseAction::RightClick);
-        }
-        if wheel != 0 {
+    }
+    if right_now && !right_prev && mouse.pending.len() < 64 {
+        mouse.pending.push(MouseAction::RightClick);
+    }
+    if wheel != 0 {
+        if let Some(MouseAction::Wheel(acc)) = mouse.pending.last_mut() {
+            *acc = acc.saturating_add(wheel);
+        } else if mouse.pending.len() < 64 {
             mouse.pending.push(MouseAction::Wheel(wheel));
         }
     }
@@ -347,6 +369,7 @@ pub fn pre_input(
         ui.queue_typing = false;
         ui.slider_drag = None;
         ui.seek_dragging = false;
+        ui.seek_target_s = None;
         ui.prev_keys = [false; 256];
         ui.prev_pad = 0;
         let mut mouse = MOUSE.lock().unwrap_or_else(|e| e.into_inner());
@@ -387,6 +410,7 @@ pub fn pre_input(
                 MouseAction::LeftUp => {
                     ui.slider_drag = None;
                     ui.seek_dragging = false;
+                    ui.seek_target_s = None;
                 }
                 MouseAction::RightClick => {
                     if ui.queue_open {
@@ -404,7 +428,8 @@ pub fn pre_input(
                 MouseAction::Wheel(delta) => {
                     let step: isize = if delta > 0 { -2 } else { 2 };
                     if ui.queue_open {
-                        let max_scroll = total_filtered.saturating_sub(1);
+                        let visible = QUEUE_VISIBLE_ROWS.load(Ordering::Relaxed).max(1);
+                        let max_scroll = total_filtered.saturating_sub(visible);
                         ui.queue_scroll =
                             (ui.queue_scroll as isize + step).clamp(0, max_scroll as isize) as usize;
                     } else {
@@ -428,15 +453,18 @@ pub fn pre_input(
                     {
                         let frac = ((px - hit.seek_bar.x) / hit.seek_bar.w).clamp(0.0, 1.0) as f64;
                         let target_s = frac * playback.duration;
-                        let delta_ms = ((target_s - playback.position) * 1000.0) as i32;
+                        let base_s = ui.seek_target_s.unwrap_or(playback.position);
+                        let delta_ms = ((target_s - base_s) * 1000.0) as i32;
                         if delta_ms.abs() >= 350 {
                             backend::seek(runtime, delta_ms);
+                            ui.seek_target_s = Some(target_s);
                         }
                     }
                 }
                 MouseAction::LeftDown(px, py) => {
                     ui.slider_drag = None;
                     ui.seek_dragging = false;
+                    ui.seek_target_s = None;
 
                     if hit.close_btn.contains(px, py) {
                         backend::menu_open(runtime, false);
@@ -466,6 +494,7 @@ pub fn pre_input(
                             backend::seek(runtime, delta_ms);
                         }
                         ui.seek_dragging = true;
+                        ui.seek_target_s = Some(target_s);
                         continue;
                     }
                     if let Some((tab_idx, _)) = hit
@@ -608,20 +637,29 @@ pub fn pre_input(
                 ui.queue_typing = false;
             } else if edge_key(&ui, VK_RETURN) {
                 ui.queue_typing = false;
-            } else if edge_key(&ui, VK_BACK) {
-                ui.queue_query.pop();
-                ui.queue_selected = 0;
-                ui.queue_scroll = 0;
-            } else if !snapshot.typed_text().is_empty() {
-                for ch in snapshot.typed_text().chars() {
-                    if ch == '\u{8}' {
-                        ui.queue_query.pop();
-                    } else if !ch.is_control() && ui.queue_query.len() < 96 {
-                        ui.queue_query.push(ch);
+            } else {
+                let mut changed = false;
+                let typed = snapshot.typed_text();
+                let typed_has_bs = typed.contains('\u{8}');
+                if edge_key(&ui, VK_BACK) && !typed_has_bs {
+                    ui.queue_query.pop();
+                    changed = true;
+                }
+                if !typed.is_empty() {
+                    for ch in typed.chars() {
+                        if ch == '\u{8}' {
+                            ui.queue_query.pop();
+                            changed = true;
+                        } else if !ch.is_control() && ui.queue_query.len() < 96 {
+                            ui.queue_query.push(ch);
+                            changed = true;
+                        }
                     }
                 }
-                ui.queue_selected = 0;
-                ui.queue_scroll = 0;
+                if changed {
+                    ui.queue_selected = 0;
+                    ui.queue_scroll = 0;
+                }
             }
         } else {
             if edge_key(&ui, VK_ESCAPE) || edge_pad(&ui, XI_B) {
@@ -654,14 +692,27 @@ pub fn pre_input(
             }
         }
         true
-    } else if !before.typing
-        && ((before.tab == 5 && tab_forward) || (before.tab == 0 && tab_backward))
-    {
-        ui.queue_open = true;
-        ui.queue_typing = false;
-        true
     } else {
-        false
+        // Do not hijack Tab/LB/RB into Queue while C++ is capturing a key/pad binding
+        // or inside a child sub-page (e.g. recording RB on the Advanced/Controls tabs).
+        let native_busy = {
+            let guard = VIEW.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().is_some_and(|v| {
+                v.rows
+                    .iter()
+                    .any(|r| r.flags & (ROW_RECORDING | ROW_CHILD) != 0)
+            })
+        };
+        if !before.typing
+            && !native_busy
+            && ((before.tab == 5 && tab_forward) || (before.tab == 0 && tab_backward))
+        {
+            ui.queue_open = true;
+            ui.queue_typing = false;
+            true
+        } else {
+            false
+        }
     };
 
     for vk in 0..256usize {
@@ -753,15 +804,21 @@ pub fn update(
             view.filtered_tracks = filter_tracks(&view.tracks, &ui.queue_query);
             if view.filtered_tracks.is_empty() {
                 ui.queue_selected = 0;
+                ui.last_queue_selected = 0;
                 ui.queue_scroll = 0;
             } else {
+                let visible = QUEUE_VISIBLE_ROWS.load(Ordering::Relaxed).max(1);
                 ui.queue_selected = ui.queue_selected.min(view.filtered_tracks.len() - 1);
-                if ui.queue_selected < ui.queue_scroll {
-                    ui.queue_scroll = ui.queue_selected;
-                } else if ui.queue_selected >= ui.queue_scroll + 9 {
-                    ui.queue_scroll = ui.queue_selected.saturating_sub(8);
+                if ui.queue_selected != ui.last_queue_selected {
+                    ui.last_queue_selected = ui.queue_selected;
+                    if ui.queue_selected < ui.queue_scroll {
+                        ui.queue_scroll = ui.queue_selected;
+                    } else if ui.queue_selected >= ui.queue_scroll + visible {
+                        ui.queue_scroll = ui.queue_selected + 1 - visible;
+                    }
                 }
-                ui.queue_scroll = ui.queue_scroll.min(view.filtered_tracks.len() - 1);
+                let max_scroll = view.filtered_tracks.len().saturating_sub(visible);
+                ui.queue_scroll = ui.queue_scroll.min(max_scroll);
             }
         } else {
             let (hdr, _) = backend::tracks(runtime, &mut []);
@@ -1026,34 +1083,43 @@ fn width(overlay: &Overlay, value: &str, scale: f32) -> f32 {
     w
 }
 
-/// Fits without allocating or cutting a UTF-8 scalar.
-fn fit<'a>(overlay: &Overlay, value: &'a str, scale: f32, room: f32) -> &'a str {
-    if room <= 0.0 {
+/// Binary-searches the longest UTF-8 prefix of `value` whose measured width
+/// fits within `room`, without allocating or splitting multi-byte scalars.
+fn fit_with<'a, F: Fn(&str) -> f32>(value: &'a str, room: f32, measure: F) -> &'a str {
+    if room <= 0.0 || value.is_empty() {
         return "";
     }
-    if width(overlay, value, scale) <= room {
+    if measure(value) <= room {
         return value;
     }
     let mut low = 0usize;
     let mut high = value.len();
     while low < high {
-        let mut middle = (low + high + 1) / 2;
-        while middle > 0 && !value.is_char_boundary(middle) {
-            middle -= 1;
+        let target = low + (high - low + 1) / 2;
+        let mut middle = value.floor_char_boundary(target);
+        if middle <= low {
+            // `target` landed inside the multi-byte scalar starting at `low`:
+            // advance past that scalar so every iteration makes strict progress.
+            let Some(ch) = value[low..].chars().next() else {
+                break;
+            };
+            middle = low + ch.len_utf8();
+            if middle > high {
+                break;
+            }
         }
-        if middle == 0 {
-            break;
-        }
-        if width(overlay, &value[..middle], scale) <= room {
+        if measure(&value[..middle]) <= room {
             low = middle;
         } else {
-            high = middle - 1;
-            while high > 0 && !value.is_char_boundary(high) {
-                high -= 1;
-            }
+            high = value.floor_char_boundary(middle.saturating_sub(1));
         }
     }
     &value[..low]
+}
+
+/// Fits without allocating or cutting a UTF-8 scalar.
+fn fit<'a>(overlay: &Overlay, value: &'a str, scale: f32, room: f32) -> &'a str {
+    fit_with(value, room, |prefix| width(overlay, prefix, scale))
 }
 
 fn paragraph(
@@ -2109,9 +2175,10 @@ fn paint_queue<F: Fn(HitRect) -> bool>(
 
     let row_h = 44.0 * unit;
     let visible = ((rows_h / row_h).floor() as usize).clamp(1, 14);
+    QUEUE_VISIBLE_ROWS.store(visible, Ordering::Relaxed);
     let first = view
         .queue_scroll
-        .min(view.filtered_tracks.len().saturating_sub(1));
+        .min(view.filtered_tracks.len().saturating_sub(visible));
     let end = (first + visible).min(view.filtered_tracks.len());
     let playing_idx = view.tracks_header.current_index;
 
@@ -2645,17 +2712,27 @@ fn paint_hud(overlay: &Overlay, view: &View) {
         let baseline_y =
             (playback.lyrics_y * overlay.height).clamp(lyric_px, overlay.height - 4.0 * unit);
         if playback.lyrics_track != 0 && !title.is_empty() {
+            let has_artist = !artist.is_empty();
             let separator = " - ";
             let title_w = width(overlay, title, prefix_scale);
-            let sep_w = width(overlay, separator, prefix_scale);
-            let artist_w = width(overlay, artist, prefix_scale);
+            let sep_w = if has_artist {
+                width(overlay, separator, prefix_scale)
+            } else {
+                0.0
+            };
+            let artist_w = if has_artist {
+                width(overlay, artist, prefix_scale)
+            } else {
+                0.0
+            };
             let ending = width(overlay, ": ", prefix_scale);
             let lyric_w = width(overlay, lyric, lyric_scale);
             let prefix_w = title_w + sep_w + artist_w + ending;
             let total = prefix_w + lyric_w;
             if total <= room {
-                let start = (center_x - total * 0.5)
-                    .clamp(32.0 * unit, overlay.width - total - 32.0 * unit);
+                let min_x = 32.0 * unit;
+                let max_x = (overlay.width - total - 32.0 * unit).max(min_x);
+                let start = (center_x - total * 0.5).clamp(min_x, max_x);
                 text(
                     overlay,
                     title,
@@ -2666,26 +2743,28 @@ fn paint_hud(overlay: &Overlay, view: &View) {
                     0,
                 );
                 let mut cursor = start + title_w;
-                text(
-                    overlay,
-                    separator,
-                    cursor,
-                    baseline_y,
-                    prefix_scale,
-                    0xc4afc7cc,
-                    0,
-                );
-                cursor += sep_w;
-                text(
-                    overlay,
-                    artist,
-                    cursor,
-                    baseline_y,
-                    prefix_scale,
-                    0xc4afc7cc,
-                    0,
-                );
-                cursor += artist_w;
+                if has_artist {
+                    text(
+                        overlay,
+                        separator,
+                        cursor,
+                        baseline_y,
+                        prefix_scale,
+                        0xc4afc7cc,
+                        0,
+                    );
+                    cursor += sep_w;
+                    text(
+                        overlay,
+                        artist,
+                        cursor,
+                        baseline_y,
+                        prefix_scale,
+                        0xc4afc7cc,
+                        0,
+                    );
+                    cursor += artist_w;
+                }
                 text(
                     overlay,
                     ": ",
@@ -2700,14 +2779,18 @@ fn paint_hud(overlay: &Overlay, view: &View) {
             } else {
                 let available = (room - prefix_w.min(room * 0.35)).max(40.0);
                 let shown = fit(overlay, lyric, lyric_scale, available);
-                let x = (center_x - width(overlay, shown, lyric_scale) * 0.5)
-                    .clamp(32.0 * unit, overlay.width - 32.0 * unit);
+                let shown_w = width(overlay, shown, lyric_scale);
+                let min_x = 32.0 * unit;
+                let max_x = (overlay.width - shown_w - 32.0 * unit).max(min_x);
+                let x = (center_x - shown_w * 0.5).clamp(min_x, max_x);
                 text(overlay, shown, x, baseline_y, lyric_scale, colour, 0);
             }
         } else {
             let shown = fit(overlay, lyric, lyric_scale, room);
-            let x = (center_x - width(overlay, shown, lyric_scale) * 0.5)
-                .clamp(32.0 * unit, overlay.width - 32.0 * unit);
+            let shown_w = width(overlay, shown, lyric_scale);
+            let min_x = 32.0 * unit;
+            let max_x = (overlay.width - shown_w - 32.0 * unit).max(min_x);
+            let x = (center_x - shown_w * 0.5).clamp(min_x, max_x);
             text(overlay, shown, x, baseline_y, lyric_scale, colour, 0);
         }
     }
@@ -2809,5 +2892,21 @@ mod tests {
             40_000_000_000
         );
         assert_eq!(hud.step(false, 2, false, s1, t2, 1, true, 37_000_000_000, life), 0);
+    }
+
+    #[test]
+    fn fit_with_terminates_cleanly_on_multibyte_utf8_boundaries() {
+        let by_chars = |s: &str| s.chars().count() as f32 * 10.0;
+        // Exact regression counterexample that previously looped infinitely:
+        assert_eq!(fit_with("aé", 15.0, by_chars), "a");
+        assert_eq!(fit_with("aé", 20.0, by_chars), "aé");
+        assert_eq!(fit_with("é", 5.0, by_chars), "");
+        assert_eq!(fit_with("é", 10.0, by_chars), "é");
+        assert_eq!(fit_with("Track — 日本語", 95.0, by_chars), "Track — 日");
+        assert_eq!(fit_with("Track — 日本語", 105.0, by_chars), "Track — 日本");
+        assert_eq!(fit_with("😀🎵a", 15.0, by_chars), "😀");
+        assert_eq!(fit_with("😀🎵a", 25.0, by_chars), "😀🎵");
+        assert_eq!(fit_with("😀🎵a", 0.0, by_chars), "");
+        assert_eq!(fit_with("", 50.0, by_chars), "");
     }
 }

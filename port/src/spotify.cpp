@@ -37,6 +37,7 @@ std::mutex g_mu;
 SpotifyState g_state;
 std::deque<int> g_cmds;
 std::atomic<bool> g_want_play{false};
+std::atomic<bool> g_direct_volume{false};
 std::atomic<float> g_volume{1.0f};
 std::atomic<int> g_seek_ms{0};
 
@@ -107,8 +108,76 @@ std::string track_key(const MediaTrack& track)
     return track.id + '\x1f' + track.title + '\x1f' + track.artist;
 }
 
+// Offloads HTTP artwork fetches from the MPRIS control loop so slow CDNs
+// never stall Play/Pause/Next/Seek commands.
+class AsyncArtFetcher {
+public:
+    AsyncArtFetcher()
+        : worker_([this] { loop(); }) {}
+
+    ~AsyncArtFetcher()
+    {
+        {
+            std::lock_guard lock(mu_);
+            stop_ = true;
+        }
+        cv_.notify_one();
+        if (worker_.joinable()) worker_.join();
+    }
+
+    void request(std::string uri)
+    {
+        {
+            std::lock_guard lock(mu_);
+            ++gen_;
+            pending_ = std::move(uri);
+            has_work_ = true;
+        }
+        cv_.notify_one();
+    }
+
+    void cancel()
+    {
+        std::lock_guard lock(mu_);
+        ++gen_;
+        pending_.clear();
+        has_work_ = false;
+    }
+
+private:
+    void loop()
+    {
+        for (;;) {
+            std::string uri;
+            uint64_t seq = 0;
+            {
+                std::unique_lock lock(mu_);
+                cv_.wait(lock, [this] { return stop_ || has_work_; });
+                if (stop_) return;
+                uri = std::move(pending_);
+                seq = gen_;
+                has_work_ = false;
+            }
+            auto bytes = artwork_bytes(uri);
+            std::lock_guard lock(mu_);
+            if (stop_ || seq != gen_) continue;
+            std::lock_guard state_lock(g_mu);
+            g_state.art = std::move(bytes);
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::string pending_;
+    uint64_t gen_ = 0;
+    bool has_work_ = false;
+    bool stop_ = false;
+    std::thread worker_;
+};
+
 void run()
 {
+    AsyncArtFetcher art_fetcher;
     std::unique_ptr<MediaMpris> bus;
     try {
         bus = std::make_unique<MediaMpris>();
@@ -264,9 +333,10 @@ void run()
         const bool want = g_want_play.load();
         const int kind = platform::media_player_kind(target, player, track);
 
-        // Browsers always play directly; desktop apps do so only after capture has definitively failed.
+        // Browsers always play directly; desktop apps do so when game_sound is off
+        // (no PipeWire capture active) or after capture has definitively failed.
         // MPRIS Volume is a real player command, and its old value is restored on pause/source changes.
-        const bool direct = kind == 2 || spotcap_failed(target);
+        const bool direct = kind == 2 || spotcap_failed(target) || g_direct_volume.load();
         if (direct && want && track.has_volume) {
             const float desired = g_volume.load();
             if (!changed_direct_volume) {
@@ -329,13 +399,20 @@ void run()
             try {
                 if (track.length_us > 0 && to >= track.length_us && repeat_enabled && song_id == repeat_song) {
                     if (bus->seek_to(player, track, 0)) {
+                        track.position_us = 0;
                         if (repeat_left > 0 && --repeat_left == 0) repeat_enabled = false;
                     }
                 } else if (track.length_us > 0 && to >= track.length_us) {
                     bus->command(player, "Next");
-                } else if (!bus->seek_to(player, track, to)) LOG_MEDIA("media: %s does not support MPRIS seeking", player.c_str());
+                    poll_at = 0;
+                } else if (bus->seek_to(player, track, to)) {
+                    track.position_us = to;
+                    poll_at = now + 250;
+                } else {
+                    LOG_MEDIA("media: %s does not support MPRIS seeking", player.c_str());
+                }
             } catch (const std::exception& e) { LOG_MEDIA("media: seek failed: %s", e.what()); }
-            position_base = std::max<int64_t>(0, to) / 1e6;
+            position_base = std::max<int64_t>(0, track.position_us) / 1e6;
             position_at = now;
         }
 
@@ -353,11 +430,19 @@ void run()
         const bool art_changed = track.artwork != last_art;
         if (art_changed) {
             last_art = track.artwork;
-            cached_art = artwork_bytes(track.artwork);
-        }
-        if (song_changed || art_changed) {
-            std::lock_guard lock(g_mu);
-            g_state.art = cached_art;
+            if (track.artwork.empty() || track.artwork.starts_with("file://")) {
+                art_fetcher.cancel();
+                cached_art = artwork_bytes(track.artwork);
+                std::lock_guard lock(g_mu);
+                g_state.art = cached_art;
+            } else {
+                cached_art.reset();
+                {
+                    std::lock_guard lock(g_mu);
+                    g_state.art.reset();
+                }
+                art_fetcher.request(track.artwork);
+            }
         }
 
         double position = position_base + (playing ? (now - position_at) / 1000.0 : 0.0);
@@ -494,6 +579,7 @@ void spotify_prev() { queue(previous); }
 void spotify_seek_by(int ms) { g_seek_ms += ms; }
 void spotify_set_shuffle(bool on) { queue(on ? shuffle_on : shuffle_off); }
 void spotify_repeat(bool on, int times) { queue(on ? repeat_on + std::clamp(times, 0, 99) : repeat_off); }
+void spotify_set_direct(bool direct) { g_direct_volume = direct; }
 void spotify_set_volume(float value) { g_volume = std::clamp(value, 0.0f, 1.0f); }
 
 SpotifyState spotify_state()

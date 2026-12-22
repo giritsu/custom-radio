@@ -302,13 +302,24 @@ bool MediaMpris::command(const std::string& player, const std::string& method)
 
 bool MediaMpris::seek_to(const std::string& player, const MediaTrack& track, int64_t position_us)
 {
-    if (!track.control || !track.seek || track.id.empty()) return false;
+    if (!track.control || !track.seek) return false;
     const int64_t clamped = std::max<int64_t>(0, position_us);
-    call(bus_, player.c_str(), "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "SetPosition",
+    // Validate mpris:trackid before passing it as DBUS_TYPE_OBJECT_PATH; non-path IDs
+    // (such as "spotify:track:...") would otherwise trip libdbus validation.
+    if (!track.id.empty() && dbus_validate_path(track.id.c_str(), nullptr)) {
+        call(bus_, player.c_str(), "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "SetPosition",
+             [&](DBusMessage* message) {
+                 const char* id = track.id.c_str();
+                 if (!dbus_message_append_args(message, DBUS_TYPE_OBJECT_PATH, &id, DBUS_TYPE_INT64, &clamped,
+                                               DBUS_TYPE_INVALID)) throw std::runtime_error("D-Bus argument allocation failed");
+             });
+        return true;
+    }
+    const int64_t offset = clamped - track.position_us;
+    call(bus_, player.c_str(), "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "Seek",
          [&](DBusMessage* message) {
-             const char* id = track.id.c_str();
-             if (!dbus_message_append_args(message, DBUS_TYPE_OBJECT_PATH, &id, DBUS_TYPE_INT64, &clamped,
-                                           DBUS_TYPE_INVALID)) throw std::runtime_error("D-Bus argument allocation failed");
+             if (!dbus_message_append_args(message, DBUS_TYPE_INT64, &offset, DBUS_TYPE_INVALID))
+                 throw std::runtime_error("D-Bus argument allocation failed");
          });
     return true;
 }

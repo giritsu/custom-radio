@@ -51,6 +51,10 @@ pub fn stage(s: &Services, hooks: &Hooks) -> bool {
 }
 
 unsafe extern "C" fn before(_user: usize, regs: *mut Regs) {
+    let Some(_life) = crate::services::hook_guard() else {
+        REQUESTS.with(|requests| requests.borrow_mut().push(false));
+        return;
+    };
     let regs = unsafe { &*regs };
     let hash = regs.rdx as u32;
     let kind = regs.r8 as u32;
@@ -72,6 +76,9 @@ unsafe extern "C" fn after(_user: usize, regs: *mut Regs) {
     if !ours {
         return;
     }
+    let Some(_life) = crate::services::hook_guard() else {
+        return;
+    };
     let settings = SETTINGS.load(Ordering::Acquire);
     if settings == 0 {
         return;

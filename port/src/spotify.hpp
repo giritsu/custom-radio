@@ -59,7 +59,8 @@ void spotify_set_shuffle(bool on);
 // song). The controller takes the player back to the song's start just before it ends (Spotify
 // ignores Windows' repeat-one request). spotify_state().repeat says while it lasts.
 void spotify_repeat(bool on, int times = 0);
-void spotify_set_volume(float v);         // 0..1, the player's volume in the Windows mixer
+void spotify_set_direct(bool direct);     // true when playing directly (not captured into game audio)
+void spotify_set_volume(float v);         // 0..1, the player's volume in the mixer / MPRIS
 SpotifyState spotify_state();
 
 } // namespace fm

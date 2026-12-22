@@ -3,7 +3,7 @@
 // our private key is redirected; WKTT and every other label keep their objects.
 use crate::{
     SERVICES, Services,
-    title::{STATION_KEY, WKTT_KEY},
+    title::{HOOK_GATE, STATION_KEY, WKTT_KEY},
 };
 use pengvin_mod::hooks::{Hooks, Regs};
 use std::{
@@ -132,11 +132,15 @@ pub fn stage(s: &Services, hooks: &Hooks) -> bool {
             Some(before),
             Some(after),
             0,
-            None,
+            Some(&HOOK_GATE),
         )
     }
 }
 unsafe extern "C" fn before(_user: usize, regs: *mut Regs) {
+    let Some(_life) = crate::services::hook_guard() else {
+        REQUESTS.with(|requests| requests.borrow_mut().push(false));
+        return;
+    };
     let regs = unsafe { &mut *regs };
     let hash = regs.rdx as u32;
     let ours = hash == STATION_KEY;
@@ -150,6 +154,9 @@ unsafe extern "C" fn after(_user: usize, regs: *mut Regs) {
     if !ours {
         return;
     }
+    let Some(_life) = crate::services::hook_guard() else {
+        return;
+    };
     let regs = unsafe { &mut *regs };
     let cached = ACTIVE_LABEL.load(Ordering::Acquire);
     if cached != 0 {

@@ -116,13 +116,14 @@ void MusicWatch::run(std::filesystem::path directory)
     std::unique_lock lock(mutex_);
     bool dirty = pollingFallback;
     uint64_t changedAt = 0;
+    uint64_t lastPollScan = ticks();
     for (;;) {
         if (stop_.load(std::memory_order_relaxed)) break;
         lock.unlock();
         pollfd io{descriptor, POLLIN, 0};
         // Initially poll immediately, then allow two quiet seconds. Native
         // writers producing directory events keep extending that quiet period.
-        if (!dirty && descriptor >= 0 && poll(&io, 1, 2000) < 0 && errno != EINTR) {
+        if (!dirty && !pollingFallback && descriptor >= 0 && poll(&io, 1, 2000) < 0 && errno != EINTR) {
             fail("Music folder watch failed");
             pollingFallback = true;
         }
@@ -134,13 +135,18 @@ void MusicWatch::run(std::filesystem::path directory)
                 if (length <= 0) break;
                 for (size_t offset = 0; offset + sizeof(inotify_event) <= static_cast<size_t>(length);) {
                     const auto& event = *reinterpret_cast<const inotify_event*>(data + offset);
-                    if (event.wd == IN_Q_OVERFLOW) {
+                    if (event.mask & IN_Q_OVERFLOW) {
                         pollingFallback = true;
+                        dirty = true;
+                        changedAt = ticks();
                         offset += sizeof(inotify_event) + event.len;
                         continue;
                     }
-                    if (const auto parent = watchNames.find(event.wd);
-                        parent != watchNames.end() && event.len && event.name[0]) {
+                    if (event.mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED)) {
+                        watchNames.erase(event.wd);
+                        if (!pollingFallback) addTree(directory);
+                    } else if (const auto parent = watchNames.find(event.wd);
+                               parent != watchNames.end() && event.len && event.name[0]) {
                         std::error_code ec;
                         if (std::filesystem::is_directory(parent->second / event.name, ec) && !ec) {
                             const auto relative = parent->second / event.name;
@@ -155,7 +161,8 @@ void MusicWatch::run(std::filesystem::path directory)
         }
         if (stop_.load(std::memory_order_relaxed)) break;
         auto now = ticks();
-        if (dirty && (!changedAt || now >= changedAt + 2000)) {
+        const bool pollDue = pollingFallback && now >= lastPollScan + 2000;
+        if ((dirty && (!changedAt || now >= changedAt + 2000)) || pollDue) {
             auto next = scan(path_text(directory));
             if (next != known) {
                 known = std::move(next);
@@ -167,9 +174,10 @@ void MusicWatch::run(std::filesystem::path directory)
             }
             dirty = false;
             changedAt = 0;
+            lastPollScan = now;
         }
         lock.lock();
-        wake_.wait_for(lock, std::chrono::milliseconds(dirty ? 2000 : 250), [this] {
+        wake_.wait_for(lock, std::chrono::milliseconds((dirty || pollingFallback) ? 2000 : 250), [this] {
             return stop_.load(std::memory_order_relaxed);
         });
     }

@@ -398,7 +398,7 @@ pub(crate) fn draw(overlay: &Overlay) {
 }
 
 pub(crate) fn tick(_frame: u32, _dt: f64, player: bool) {
-    let Ok(_life) = LIFETIME.try_read() else {
+    let Some(_life) = services::hook_guard() else {
         return;
     };
     let Ok(mut guard) = CONTROLLER.try_lock() else {
@@ -411,16 +411,22 @@ pub(crate) fn tick(_frame: u32, _dt: f64, player: bool) {
     let Some(s) = services::get() else { return };
     entry::set_logging(backend::logging_enabled());
     if !player || s.script_thread() == 0 {
-        process_input(s, c.backend, observed_flags(s));
         backend::publish(c.backend, &State::new());
+        let (info, playback) = process_input(s, c.backend, observed_flags(s));
+        world_mix::sync_playback(c.backend as *mut c_void, &playback);
+        wheel::publish(c.backend as *mut _, Some(&info), 0);
+        metadata::publish(Some(info), 0);
         return;
     }
     let mut source = RadioSource::default();
     unsafe { radio_adapter_tick(c.backend as *mut _, &block(s), &mut source) };
     meta::set_settings(unsafe { radio_adapter_settings(c.backend as *mut _) } as usize);
     let Some(state) = sample(s, c, source) else {
-        process_input(s, c.backend, observed_flags(s));
         backend::publish(c.backend, &State::new());
+        let (info, playback) = process_input(s, c.backend, observed_flags(s));
+        world_mix::sync_playback(c.backend as *mut c_void, &playback);
+        wheel::publish(c.backend as *mut _, Some(&info), 0);
+        metadata::publish(Some(info), 0);
         return;
     };
     backend::publish(c.backend, &state);
@@ -438,9 +444,11 @@ pub(crate) fn tick(_frame: u32, _dt: f64, player: bool) {
 
 pub(crate) fn shutdown() {
     let _life = LIFETIME.write().unwrap_or_else(|error| error.into_inner());
+    let services_ref = services::get();
+    services::mark_shutdown();
     world_mix::shutdown();
     HOOK_GATE.store(0, std::sync::atomic::Ordering::Release);
-    if let Some(s) = services::get() {
+    if let Some(s) = services_ref {
         menu::release(s);
         input::stop(s);
     } else {

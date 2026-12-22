@@ -8,7 +8,10 @@ use crate::{
 use pengvin_mod::hooks::{Hooks, Regs};
 use std::{
     cell::{Cell, RefCell},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 const MEDIA: u32 = 0xf73ec61a;
 const SONG: u32 = 0x9809dd82;
@@ -27,11 +30,13 @@ const SONG_PROLOGUE: [u8; 17] = [
     0x28,
 ];
 const STATION_PROLOGUE: [u8; 8] = [0x56, 0x57, 0x48, 0x83, 0xEC, 0x58, 0x48, 0x89];
+static STATION_CACHE_GEN: AtomicU64 = AtomicU64::new(1);
 thread_local! {
     static SONG_CUSTOM: Cell<bool> = const { Cell::new(false) };
-    // Radio wheel song/artist queries arrive twice per frame for the same entity; cache the
-    // station result briefly so the title is not asked every frame.
-    static STATION_CACHE: Cell<(usize, u32, u64)> = const { Cell::new((0, 0, 0)) };
+    // Radio wheel song/artist queries arrive twice per frame for the same entity; cache
+    // by entity (lo, hi) handle value (not the caller's stack pointer) and invalidate
+    // whenever radio power/station state changes.
+    static STATION_CACHE: Cell<(u64, u64, u64, u32, u64)> = const { Cell::new((0, 0, 0, 0, 0)) };
 }
 #[derive(Default, Clone, Copy)]
 pub struct Hints {
@@ -106,7 +111,11 @@ pub fn hints() -> Hints {
 }
 pub fn publish(info: Option<Info>, flags: u32) {
     let mut ui = UI.lock().unwrap_or_else(|e| e.into_inner());
-    ui.powered = radio_on(flags);
+    let next_powered = radio_on(flags);
+    if ui.powered != next_powered {
+        ui.powered = next_powered;
+        STATION_CACHE_GEN.fetch_add(1, Ordering::Release);
+    }
     if let Some(info) = info {
         ui.info = info;
     }
@@ -240,16 +249,28 @@ fn song_entity_is_custom(s: &Services, entity: usize) -> bool {
     }
 }
 fn cached_custom(s: &Services, entity: usize, at: u64) -> bool {
-    let (cached_entity, cached_station, cached_at) = STATION_CACHE.with(|cache| cache.get());
-    if cached_entity == entity && at.saturating_sub(cached_at) <= 100_000_000 {
-        return cached_station == STATION_KEY;
+    let (Some(lo), Some(hi)) = (s.u64(entity), s.u64(entity + 8)) else {
+        return false;
+    };
+    let cache_gen = STATION_CACHE_GEN.load(Ordering::Acquire);
+    let (c_lo, c_hi, c_gen, c_station, c_at) = STATION_CACHE.with(|cache| cache.get());
+    if c_lo == lo
+        && c_hi == hi
+        && c_gen == cache_gen
+        && at.saturating_sub(c_at) <= 25_000_000
+    {
+        return c_station == STATION_KEY;
     }
     let custom = song_entity_is_custom(s, entity);
     let station = if custom { STATION_KEY } else { 0 };
-    STATION_CACHE.with(|cache| cache.set((entity, station, at)));
+    STATION_CACHE.with(|cache| cache.set((lo, hi, cache_gen, station, at)));
     custom
 }
 unsafe extern "C" fn song_before(_user: usize, regs: *mut Regs) {
+    let Some(_life) = crate::services::hook_guard() else {
+        SONG_CUSTOM.with(|value| value.set(false));
+        return;
+    };
     let regs = unsafe { &*regs };
     let entity = regs.rcx as usize;
     let mut custom = false;
@@ -262,6 +283,9 @@ unsafe extern "C" fn song_before(_user: usize, regs: *mut Regs) {
 unsafe extern "C" fn song_after(_user: usize, regs: *mut Regs) {
     let custom = SONG_CUSTOM.with(|value| value.replace(false));
     if custom {
+        let Some(_life) = crate::services::hook_guard() else {
+            return;
+        };
         let regs = unsafe { &mut *regs };
         regs.rax = 0;
     }

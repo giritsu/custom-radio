@@ -77,14 +77,23 @@ size_t HttpConn::on_header(char* data, size_t size, size_t count, void* self)
     const size_t bytes = size * count;
     try {
         std::string line(data, bytes);
-        if (line.rfind("HTTP/", 0) == 0) {
+        if (line.rfind("HTTP/", 0) == 0 || line.rfind("ICY ", 0) == 0) {
             http.status_ = 0;
             http.headers_done_ = false;
             http.headers_.clear();
         } else if (line == "\r\n" || line == "\n") {
-            http.headers_done_ = true;
-            // A perform call can otherwise consume an unbounded radio stream before open returns.
-            if (http.curl_ && curl_easy_pause(http.curl_, CURLPAUSE_RECV) == CURLE_OK) http.paused_ = true;
+            long code = 0, redirs = 0;
+            if (http.curl_) {
+                curl_easy_getinfo(http.curl_, CURLINFO_RESPONSE_CODE, &code);
+                curl_easy_getinfo(http.curl_, CURLINFO_REDIRECT_COUNT, &redirs);
+            }
+            const bool redirecting = (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) &&
+                                     http.headers_.count("location") && redirs < 5;
+            if (!redirecting) {
+                http.headers_done_ = true;
+                // A perform call can otherwise consume an unbounded radio stream before open returns.
+                if (http.curl_ && curl_easy_pause(http.curl_, CURLPAUSE_RECV) == CURLE_OK) http.paused_ = true;
+            }
         } else {
             const size_t colon = line.find(':');
             if (colon != std::string::npos) {
@@ -154,7 +163,9 @@ uint32_t HttpConn::open(const std::wstring& url, LogFn log)
     curl_easy_setopt(curl_, CURLOPT_LOW_SPEED_TIME, 10L);
     curl_easy_setopt(curl_, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(curl_, CURLOPT_PROTOCOLS_STR, "http,https");
-    curl_easy_setopt(curl_, CURLOPT_FOLLOWLOCATION, 0L);
+    curl_easy_setopt(curl_, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(curl_, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl_, CURLOPT_MAXREDIRS, 5L);
     curl_easy_setopt(curl_, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(curl_, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(curl_, CURLOPT_HEADERDATA, this);

@@ -538,18 +538,28 @@ pub fn publish(runtime: *mut c_void, info: Option<&Info>, flags: u32) {
     if art.revision == info.artwork_revision {
         return;
     }
-    art.revision = info.artwork_revision;
-    art.bytes.clear();
-    if info.title[0] == 0 && info.artist[0] == 0 {
+    if info.artwork_revision == 0 {
+        art.revision = 0;
+        art.bytes.clear();
         return;
     }
-    let n = unsafe { spotify_radio_artwork(runtime, art.revision, std::ptr::null_mut(), 0) };
+    if info.title[0] == 0 && info.artist[0] == 0 {
+        art.bytes.clear();
+        return;
+    }
+    let n = unsafe {
+        spotify_radio_artwork(runtime, info.artwork_revision, std::ptr::null_mut(), 0)
+    };
     if n == 0 || n > 4 * 1024 * 1024 {
         return;
     }
     let mut bytes = vec![0; n];
-    if unsafe { spotify_radio_artwork(runtime, art.revision, bytes.as_mut_ptr(), n) } == n {
+    if unsafe {
+        spotify_radio_artwork(runtime, info.artwork_revision, bytes.as_mut_ptr(), n)
+    } == n
+    {
         art.bytes = bytes;
+        art.revision = info.artwork_revision;
     }
 }
 unsafe fn load_logo(o: &Overlay, art: &mut Art, kind: usize) {

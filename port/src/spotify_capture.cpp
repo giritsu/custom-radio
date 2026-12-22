@@ -103,6 +103,7 @@ void run()
         g_ok[target] = status.ready;
         if (status.failed) {
             if (!g_failed[target].exchange(true) && g_log) g_log("media: can't record %s: %s; it plays directly", target_name(target), status.message.c_str());
+            try { pipe->service(0, false); } catch (...) {}
             pipe->discard();
             platform::sleep_ms(50);
             continue;
@@ -114,6 +115,9 @@ void run()
             if (waiting_since && platform::ticks() - waiting_since > 8000) {
                 g_ok[target] = false;
                 if (!g_failed[target].exchange(true) && g_log) g_log("media: %s routing did not become exclusive; it plays directly", target_name(target));
+                // Immediately release our private PipeWire route so desktop speakers resume.
+                try { pipe->service(0, false); } catch (...) {}
+                waiting_since = 0;
             }
             platform::sleep_ms(10);
             continue;

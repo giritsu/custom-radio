@@ -50,8 +50,21 @@ using Args = std::vector<std::string>;
 LogFn g_log = nullptr;
 YtConfig g_cfg;
 std::wstring g_tools, g_cache;
+std::mutex g_ffmpeg_mu;
 std::string g_ffmpeg;
 std::atomic<bool> g_ready{false};
+
+std::string get_ffmpeg_path()
+{
+    std::lock_guard<std::mutex> lock(g_ffmpeg_mu);
+    return g_ffmpeg;
+}
+
+void set_ffmpeg_path(std::string path)
+{
+    std::lock_guard<std::mutex> lock(g_ffmpeg_mu);
+    g_ffmpeg = std::move(path);
+}
 std::atomic<bool> g_quit{false};
 std::thread g_setup, g_cacher;
 std::mutex g_mu;
@@ -295,7 +308,7 @@ std::string youtube_lang()
 Args ytdlp_args(const Args& extra = {})
 {
     Args args{tool_path("yt-dlp").string(), "--no-config", "--no-warnings", "--js-runtimes",
-              "deno:" + tool_path("deno").string(), "--ffmpeg-location", g_ffmpeg};
+              "deno:" + tool_path("deno").string(), "--ffmpeg-location", get_ffmpeg_path()};
     const std::string lang = youtube_lang();
     if (!lang.empty()) {
         args.push_back("--extractor-args");
@@ -389,9 +402,10 @@ bool ensure_tools()
     const fs::path ytdlp = tool_path("yt-dlp"), deno = tool_path("deno");
     const bool had_ytdlp = executable(ytdlp);
     const fs::path local_ffmpeg = tool_path("ffmpeg");
-    g_ffmpeg = executable(local_ffmpeg) ? local_ffmpeg.string() : on_path("ffmpeg");
+    const std::string resolved_ffmpeg = executable(local_ffmpeg) ? local_ffmpeg.string() : on_path("ffmpeg");
+    set_ffmpeg_path(resolved_ffmpeg);
     bool ok = true;
-    if (!had_ytdlp || !executable(deno) || g_ffmpeg.empty()) {
+    if (!had_ytdlp || !executable(deno) || resolved_ffmpeg.empty()) {
         if (!g_cfg.auto_download) {
             L("youtube: yt-dlp, deno and ffmpeg are needed in %s (auto download is off; ffmpeg may also be on PATH)",
               platform::narrow(g_tools).c_str());
@@ -411,7 +425,7 @@ bool ensure_tools()
         ok = fetch_from_zip(L"https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip",
                             L"deno", "deno");
     }
-    if (ok && g_ffmpeg.empty()) {
+    if (ok && get_ffmpeg_path().empty()) {
         L("youtube: ffmpeg is required; install the distribution's ffmpeg package");
         ok = false;
     }
@@ -838,7 +852,10 @@ void yt_add(const std::string& url, std::function<void(std::vector<YtTrack>, std
 
 void yt_stop()
 {
-    { std::lock_guard<std::mutex> lock(g_mu); g_quit = true; }
+    {
+        std::scoped_lock lock(g_mu, g_add_mu);
+        g_quit = true;
+    }
     g_cv.notify_all();
     g_add_cv.notify_all();
     if (g_setup.joinable()) g_setup.join();
@@ -968,8 +985,12 @@ void feed_audio(int output, int errors, int sink, std::atomic<bool>* stop)
 bool PcmProcess::start(const std::string& input, double start_seconds, bool is_page, bool background)
 {
     stop();
-    if (g_ffmpeg.empty()) g_ffmpeg = on_path("ffmpeg");
-    if (g_ffmpeg.empty()) return false;
+    std::string ffmpeg_bin = get_ffmpeg_path();
+    if (ffmpeg_bin.empty()) {
+        ffmpeg_bin = on_path("ffmpeg");
+        if (!ffmpeg_bin.empty()) set_ffmpeg_path(ffmpeg_bin);
+    }
+    if (ffmpeg_bin.empty()) return false;
     int output[2], input_pipe[2] = {-1, -1};
     if (pipe2(output, O_CLOEXEC) != 0) return false;
     if (is_page && pipe2(input_pipe, O_CLOEXEC) != 0) {
@@ -998,7 +1019,7 @@ bool PcmProcess::start(const std::string& input, double start_seconds, bool is_p
             return false;
         }
     }
-    Args ffmpeg{g_ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin"};
+    Args ffmpeg{ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin"};
     if (start_seconds > 0.05) {
         char seconds[32];
         std::snprintf(seconds, sizeof seconds, "%.3f", start_seconds);
@@ -1064,7 +1085,15 @@ bool PcmProcess::discard(uint64_t& frames)
     while (frames) {
         int available = 0;
         if (ioctl(state->fd, FIONREAD, &available) != 0) { frames = 0; return false; }
-        if (available < 4) return true;
+        if (available < 4) {
+            pollfd pfd{state->fd, POLLIN, 0};
+            if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+                // Writer closed the pipe with no full frame left (EOF).
+                frames = 0;
+                return false;
+            }
+            return true;
+        }
         size_t want = static_cast<size_t>(std::min<uint64_t>(std::min<uint64_t>(available, sizeof buffer), frames * 4));
         want -= want % 4;
         size_t got = 0;

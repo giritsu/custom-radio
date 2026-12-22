@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use crate::backend::now;
-use crate::services::{LIFETIME, Services};
+use crate::services::Services;
 use pengvin_mod::input::Pad;
 use std::sync::Mutex;
 
 const MENU_KEY: usize = 0x71; // Fallback F2 when host actions API is unavailable.
 const MAX_CODEPOINTS: usize = 128;
+const MAX_PAD_SLOTS: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MenuRequest {
@@ -14,13 +15,23 @@ pub enum MenuRequest {
     Open,
 }
 
+const ZERO_PAD: Pad = Pad {
+    buttons: 0,
+    left_trigger: 0.0,
+    right_trigger: 0.0,
+    left_x: 0.0,
+    left_y: 0.0,
+    right_x: 0.0,
+    right_y: 0.0,
+};
+
 struct Pending {
     keys: [u8; 256],
     key_taps: [u8; 256],
-    pad: Pad,
-    pad_taps: u16,
-    slot: u32,
-    connected: bool,
+    pads: [Pad; MAX_PAD_SLOTS],
+    pad_taps: [u16; MAX_PAD_SLOTS],
+    connected: [bool; MAX_PAD_SLOTS],
+    active_slot: usize,
     menu_request: MenuRequest,
 }
 
@@ -29,10 +40,10 @@ impl Default for Pending {
         Self {
             keys: [0; 256],
             key_taps: [0; 256],
-            pad: Pad::default(),
-            pad_taps: 0,
-            slot: 0,
-            connected: false,
+            pads: [ZERO_PAD; MAX_PAD_SLOTS],
+            pad_taps: [0; MAX_PAD_SLOTS],
+            connected: [false; MAX_PAD_SLOTS],
+            active_slot: 0,
             menu_request: MenuRequest::None,
         }
     }
@@ -41,18 +52,10 @@ impl Default for Pending {
 static PENDING: Mutex<Pending> = Mutex::new(Pending {
     keys: [0; 256],
     key_taps: [0; 256],
-    pad: Pad {
-        buttons: 0,
-        left_trigger: 0.0,
-        right_trigger: 0.0,
-        left_x: 0.0,
-        left_y: 0.0,
-        right_x: 0.0,
-        right_y: 0.0,
-    },
-    pad_taps: 0,
-    slot: 0,
-    connected: false,
+    pads: [ZERO_PAD; MAX_PAD_SLOTS],
+    pad_taps: [0; MAX_PAD_SLOTS],
+    connected: [false; MAX_PAD_SLOTS],
+    active_slot: 0,
     menu_request: MenuRequest::None,
 });
 
@@ -135,14 +138,26 @@ pub fn sample(services: &Services, typing: bool) -> Snapshot {
     shared.key_taps = [0; 256];
     let menu_request = std::mem::replace(&mut shared.menu_request, MenuRequest::None);
 
-    let buttons = map_buttons(shared.pad.buttons) | shared.pad_taps;
-    shared.pad_taps = 0;
+    let mut buttons = 0u16;
+    let mut left_trigger = 0.0f32;
+    let mut right_trigger = 0.0f32;
+    for slot in 0..MAX_PAD_SLOTS {
+        if shared.connected[slot] {
+            buttons |= map_buttons(shared.pads[slot].buttons) | shared.pad_taps[slot];
+            left_trigger = left_trigger.max(shared.pads[slot].left_trigger);
+            right_trigger = right_trigger.max(shared.pads[slot].right_trigger);
+        } else {
+            buttons |= shared.pad_taps[slot];
+        }
+        shared.pad_taps[slot] = 0;
+    }
     let triggers = |value: f32| (value.clamp(0.0, 1.0) * 255.0) as u8;
-    let vendor = if shared.connected {
-        services.pad_vendor(shared.slot)
+    let vendor_slot = if shared.connected[shared.active_slot] {
+        Some(shared.active_slot)
     } else {
-        0
+        shared.connected.iter().position(|&c| c)
     };
+    let vendor = vendor_slot.map_or(0, |slot| services.pad_vendor(slot as u32));
 
     // Always drain, including outside editors, so stale text can never leak
     // into the next native text-entry session.
@@ -160,8 +175,8 @@ pub fn sample(services: &Services, typing: bool) -> Snapshot {
         packet: Packet {
             keys,
             pad: buttons,
-            left_trigger: triggers(shared.pad.left_trigger),
-            right_trigger: triggers(shared.pad.right_trigger),
+            left_trigger: triggers(left_trigger),
+            right_trigger: triggers(right_trigger),
             now_ms: now().saturating_div(1_000_000),
             text: std::ptr::null(),
             text_len: 0,
@@ -173,11 +188,12 @@ pub fn sample(services: &Services, typing: bool) -> Snapshot {
 }
 
 pub fn key_event(vk: u8, down: bool, repeats: u16, _modifiers: u8) {
-    // Pad VK aliases arrive through on_gamepad; do not duplicate them as keys.
-    if vk >= 0xc3 {
+    // Pad VK aliases (VK_GAMEPAD_A 0xC3 .. VK_GAMEPAD_RIGHT_THUMBSTICK_LEFT 0xDA)
+    // arrive through on_gamepad; keep OEM keys (0xDB '[' and above) intact.
+    if (0xc3..=0xda).contains(&vk) {
         return;
     }
-    let Ok(_life) = LIFETIME.try_read() else {
+    let Some(_life) = crate::services::hook_guard() else {
         return;
     };
     let mut shared = PENDING.lock().unwrap_or_else(|e| e.into_inner());
@@ -192,25 +208,37 @@ pub fn key_event(vk: u8, down: bool, repeats: u16, _modifiers: u8) {
 }
 
 pub fn pad_event(slot: u32, connected: bool, pad: &mut Pad) -> u32 {
-    let Ok(_life) = LIFETIME.try_read() else {
+    let Some(_life) = crate::services::hook_guard() else {
         return 0;
     };
     let active = crate::menu::active();
+    let idx = (slot as usize).min(MAX_PAD_SLOTS - 1);
     {
         let mut shared = PENDING.lock().unwrap_or_else(|e| e.into_inner());
         if connected {
-            if shared.connected && shared.slot == slot {
-                let pressed = pad.buttons & !shared.pad.buttons;
-                shared.pad_taps |= map_buttons(pressed);
+            if shared.connected[idx] {
+                let pressed = pad.buttons & !shared.pads[idx].buttons;
+                shared.pad_taps[idx] |= map_buttons(pressed);
             } else {
-                shared.pad_taps = 0;
-                shared.slot = slot;
+                shared.pad_taps[idx] = map_buttons(pad.buttons);
             }
-            shared.connected = true;
-            shared.pad = *pad;
-        } else if shared.slot == slot || !shared.connected {
-            shared.connected = false;
-            shared.pad = Pad::default();
+            if pad.buttons != 0
+                || pad.left_trigger > 0.1
+                || pad.right_trigger > 0.1
+                || !shared.connected[shared.active_slot]
+            {
+                shared.active_slot = idx;
+            }
+            shared.connected[idx] = true;
+            shared.pads[idx] = *pad;
+        } else {
+            shared.connected[idx] = false;
+            shared.pads[idx] = ZERO_PAD;
+            if shared.active_slot == idx
+                && let Some(other) = shared.connected.iter().position(|&c| c)
+            {
+                shared.active_slot = other;
+            }
         }
     }
     if active {
@@ -249,7 +277,8 @@ fn map_buttons(native: u32) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Packet, map_buttons};
+    use super::{PENDING, Packet, Pending, key_event, map_buttons, pad_event};
+    use pengvin_mod::input::Pad;
     use std::mem::{offset_of, size_of};
 
     #[test]
@@ -260,6 +289,45 @@ mod tests {
             map_buttons(0x0400 | 0x0010 | 0x2000),
             0x0100 | 0x4000 | 0x0080
         );
+    }
+
+    #[test]
+    fn key_event_filters_gamepad_vk_aliases_but_keeps_oem_keys() {
+        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Pending::default();
+        // Gamepad alias range 0xC3..=0xDA must be dropped.
+        key_event(0xc3, true, 0, 0);
+        key_event(0xda, true, 0, 0);
+        // OEM keys 0xDB ('['), 0xDC ('\\'), 0xDD (']'), 0xDE ('\'') must pass through.
+        key_event(0xdb, true, 0, 0);
+        key_event(0xdd, true, 0, 0);
+        let shared = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(shared.keys[0xc3], 0);
+        assert_eq!(shared.keys[0xda], 0);
+        assert_eq!(shared.keys[0xdb], 1);
+        assert_eq!(shared.key_taps[0xdb], 1);
+        assert_eq!(shared.keys[0xdd], 1);
+        drop(shared);
+        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Pending::default();
+    }
+
+    #[test]
+    fn two_connected_controllers_do_not_clobber_each_other_taps() {
+        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Pending::default();
+        let mut p0 = Pad::default();
+        let mut p1 = Pad::default();
+        // Both slots report connected idle first.
+        pad_event(0, true, &mut p0);
+        pad_event(1, true, &mut p1);
+        // Slot 0 presses A (0x0004 -> XInput 0x1000).
+        p0.buttons = 0x0004;
+        pad_event(0, true, &mut p0);
+        // Idle slot 1 reports next: must NOT clear slot 0's pending tap.
+        pad_event(1, true, &mut p1);
+        let shared = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(shared.pad_taps[0], 0x1000);
+        assert_eq!(shared.active_slot, 0);
+        drop(shared);
+        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Pending::default();
     }
 
     #[test]

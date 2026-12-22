@@ -184,7 +184,7 @@ bool embedded_picture(const std::filesystem::path& file, std::vector<uint8_t>& b
         }
     } else if (extension == ".flac") {
         TagLib::FLAC::File audio(file.c_str());
-        if (audio.isValid() && !audio.pictureList().isEmpty()) picture = audio.pictureList().front()->render();
+        if (audio.isValid() && !audio.pictureList().isEmpty()) picture = audio.pictureList().front()->data();
     } else if (extension == ".m4a" || extension == ".mp4" || extension == ".m4b") {
         TagLib::MP4::File audio(file.c_str());
         if (audio.isValid() && audio.tag() && audio.tag()->contains("covr")) {
@@ -194,16 +194,16 @@ bool embedded_picture(const std::filesystem::path& file, std::vector<uint8_t>& b
     } else if (extension == ".ogg" || extension == ".oga" || extension == ".ogaflac") {
         TagLib::Ogg::Vorbis::File audio(file.c_str());
         if (audio.isValid() && audio.tag() && !audio.tag()->pictureList().isEmpty())
-            picture = audio.tag()->pictureList().front()->render();
+            picture = audio.tag()->pictureList().front()->data();
         if (picture.isEmpty()) {
             TagLib::Ogg::FLAC::File flac(file.c_str());
             if (flac.isValid() && flac.tag() && !flac.tag()->pictureList().isEmpty())
-                picture = flac.tag()->pictureList().front()->render();
+                picture = flac.tag()->pictureList().front()->data();
         }
     } else if (extension == ".opus") {
         TagLib::Ogg::Opus::File audio(file.c_str());
         if (audio.isValid() && audio.tag() && !audio.tag()->pictureList().isEmpty())
-            picture = audio.tag()->pictureList().front()->render();
+            picture = audio.tag()->pictureList().front()->data();
     }
     if (picture.isEmpty() || picture.size() > kMaxArt) return false;
     bytes.assign(picture.begin(), picture.end());

@@ -120,13 +120,20 @@ pub unsafe extern "C" fn pengvin_mod_entry(
     if host.is_null() || callbacks.is_null() {
         return false;
     }
-    let api = unsafe { &*host };
+    // Validate ABI version and struct sizes via raw pointers before forming
+    // references over the full HostApi / ModCallbacks structs.
+    let abi_version = unsafe { std::ptr::addr_of!((*host).abi_version).read() };
+    let host_size = unsafe { std::ptr::addr_of!((*host).size).read() } as usize;
+    let callbacks_size = unsafe { std::ptr::addr_of!((*callbacks).size).read() } as usize;
     let programs_offset = offset_of!(HostApi, programs);
-    if api.abi_version != ABI_VERSION
-        || (api.size as usize) < programs_offset + size_of::<ProgramsApi>()
+    let min_host_size = (programs_offset + size_of::<ProgramsApi>()).max(size_of::<HostApi>());
+    if abi_version != ABI_VERSION
+        || host_size < min_host_size
+        || callbacks_size < size_of::<ModCallbacks>()
     {
         return false;
     }
+    let api = unsafe { &*host };
 
     let Some(data_dir) = (unsafe { api.data_dir.text(65_536) }) else {
         return false;

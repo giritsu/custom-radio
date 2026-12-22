@@ -1,6 +1,9 @@
 //! Learn world-radio handles from the title's override calls
 //! (`radio_objects.cpp` in the upstream Custom Radio Station).
-use crate::services::{self, LIFETIME, Services};
+use crate::{
+    services::{self, Services},
+    title::HOOK_GATE,
+};
 use pengvin_mod::hooks::{Hooks, Regs};
 use std::sync::Mutex;
 
@@ -19,12 +22,12 @@ pub fn stage(s: &Services, hooks: &Hooks) -> bool {
             Some(before),
             None,
             0,
-            None,
+            Some(&HOOK_GATE),
         )
     }
 }
 unsafe extern "C" fn before(_user: usize, regs: *mut Regs) {
-    let Ok(_life) = LIFETIME.try_read() else {
+    let Some(_life) = services::hook_guard() else {
         return;
     };
     let Some(s) = services::get() else { return };

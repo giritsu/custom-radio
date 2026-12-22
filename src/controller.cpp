@@ -338,18 +338,13 @@ public:
             if (!exists || (receiver.known && !receiver.ours)) {
                 haveLastVehicle = false;
                 vehicleSelected = false;
-            } else {
-                out.selected = vehicleSelected ? 1u : 0u;
-                out.entity_lo = vehicle.lo;
-                out.entity_hi = vehicle.hi;
-                if (vehicleSelected && receiver.powered && haveListener) {
-                    Vec3 position{};
-                    if (nativeCoords(b, vehicle, position)) {
-                        const float d = distance(listener, position);
-                        const float gain = fm::g_cfg.play_outside ? distanceGain(d, true) : 0.0f;
-                        if (gain > 0) {
-                            car = {true, true, vehicle, position, d, d / sourceRange(true), gain};
-                        }
+            } else if (vehicleSelected && receiver.powered && haveListener) {
+                Vec3 position{};
+                if (nativeCoords(b, vehicle, position)) {
+                    const float d = distance(listener, position);
+                    const float gain = fm::g_cfg.play_outside ? distanceGain(d, true) : 0.0f;
+                    if (gain > 0) {
+                        car = {true, true, vehicle, position, d, d / sourceRange(true), gain};
                     }
                 }
             }
@@ -1077,8 +1072,13 @@ private:
         const std::uint64_t custom = cloneAddress;
         for (std::uint32_t i = 0; i < count; ++i) {
             if (list[i] == custom) {
-                closed = true;
-                logLine(b, "Custom Radio: cloned station is present outside the wheel; not re-adding");
+                // Temporarily outside the wheel (e.g. mission/cutscene restriction); defer
+                // rather than permanently closing registration for the rest of the session.
+                registerDelay = 60;
+                if (!unavailableLogged) {
+                    unavailableLogged = true;
+                    logLine(b, "Custom Radio: cloned station is present outside the wheel; waiting");
+                }
                 return;
             }
         }

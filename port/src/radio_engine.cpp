@@ -88,6 +88,8 @@ struct Source {
     virtual uint64_t length() { return 0; }
     // True while the sound hasn't started yet (a YouTube song downloading): don't wait in read().
     virtual bool waiting() { return false; }
+    // False for live/streaming pipes whose read() could block the audio worker during a skip.
+    virtual bool can_crossfade() const { return true; }
     std::string level_key;      // for evening out loudness (level.hpp); empty = not leveled (streams)
     TrackTags tags;             // a file's tags (ReplayGain values)
     bool has_tags = false;
@@ -223,6 +225,7 @@ struct YtSource : Source {
             ok = proc.start(input, 0, is_page, background);
         }
     }
+    bool can_crossfade() const override { return !is_page && !await; }
     ~YtSource() override { proc.stop(); yt_pin_cache(id,false); }
     size_t read(int16_t* o, size_t f) override
     {
@@ -897,6 +900,7 @@ void RadioEngine::worker()
     };
     auto paused_since = std::chrono::steady_clock::now();
     bool was_playing = false;
+    bool away_flushed = false;
     // Radio clock (see set_radio_clock): time away, and the part of it still to skip in the next songs.
     constexpr int kClockWalk = 40;   // songs passed over at most; after that, somewhere in the next one
     double away_s = 0, clock_skip_s = 0;
@@ -951,7 +955,8 @@ void RadioEngine::worker()
     unsigned long long lev_poll = 0;
     auto capture_crossfade = [&](std::unique_ptr<Source>& outgoing) {
         const int cf_ms = crossfade_ms_.load(std::memory_order_relaxed);
-        if (cf_ms <= 0 || !outgoing || !outgoing->rate || src_station < 0 || is_stream(src_station)) {
+        if (cf_ms <= 0 || !outgoing || !outgoing->rate || !outgoing->can_crossfade() ||
+            src_station < 0 || is_stream(src_station)) {
             xfade.clear();
             return;
         }
@@ -1032,11 +1037,13 @@ void RadioEngine::worker()
             // and the app itself is turned down so it isn't heard directly. If recording doesn't work, it
             // plays directly. Both capturable apps are desktop apps (Spotify, TIDAL).
             const SpotifyState sp = spotify_state();
-            const bool feed = play && game_feed_.load() && (media == 1 || media == 2 || media == 3) && sp.target == media &&
-                              sp.found && sp.desktop_app;
+            const bool failed = spotcap_failed(media);
+            const bool feed = play && game_feed_.load() && !failed && (media == 1 || media == 2 || media == 3) &&
+                              sp.target == media && sp.found && sp.desktop_app;
             spotcap_set(feed, v, media);
-            game_feed_set_live(feed && !spotcap_failed(media));
-            spotify_set_volume(feed && !spotcap_failed(media) ? kSpotifyQuietVolume : std::min(1.0f, v * gain_.load()));
+            game_feed_set_live(feed);
+            spotify_set_direct(!feed);
+            spotify_set_volume(feed ? kSpotifyQuietVolume : std::min(1.0f, v * gain_.load()));
             const char* app = media == 2 ? "Apple Music" : media == 3 ? "TIDAL" : "Spotify";
             if (sp.target != media) {
                 // The controller hasn't switched over yet: don't show the last app's song.
@@ -1068,14 +1075,26 @@ void RadioEngine::worker()
         }
 
         if (!playing_ || platform::ticks() - hb_ms_.load() > 300) {
-            if (was_playing) { out.pause(); paused_since = std::chrono::steady_clock::now(); was_playing = false; }
+            if (was_playing) {
+                out.pause();
+                paused_since = std::chrono::steady_clock::now();
+                was_playing = false;
+                away_flushed = false;
+            }
+            // Radio Clock: once away long enough that resume will jump forward, flush stale
+            // buffered samples out of game_audio's ring now so re-entering the car does not
+            // play a burst of the old position before the worker seeks to the new time.
+            if (clock_on_ && !away_flushed && away_s >= 3.0 && src && !is_stream(src_station)) {
+                flush_output(out);
+                away_flushed = true;
+            }
             // Live streams can't really pause: drop the connection after 3 s and reconnect on resume.
             if (src && is_stream(src_station) &&
                 std::chrono::steady_clock::now() - paused_since > std::chrono::seconds(3)) {
                 src.reset();
                 flush_output(out);
             }
-            platform::sleep_ms(30);
+            platform::sleep_ms(10);
             continue;
         }
 
@@ -1415,7 +1434,7 @@ void RadioEngine::worker()
                      (unsigned)(played / src->rate) % 60);
             }
         }
-        if (!was_playing) away_s = 0;
+        if (!was_playing) { away_s = 0; away_flushed = false; }
         if (!was_playing) { out.resume(); was_playing = true; pace_clock = 0; }
 
         // Scrubbing: move through the current song (local files).

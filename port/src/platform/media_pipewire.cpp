@@ -57,34 +57,35 @@ struct LoopLock {
     pw_thread_loop* loop;
 };
 
-// Single producer (PipeWire data thread), single consumer (capture service thread).
+// Wait-free single-producer (PipeWire data thread), single-consumer (capture service thread).
+// Producer only writes `write`; consumer only writes `read` (both pop and clear run on consumer).
 struct FloatRing {
     std::array<float, kRingFrames * 2> samples{};
     std::atomic<uint64_t> write{0}, read{0};
 
     void push(const float* input, size_t frames) noexcept
     {
-        uint64_t end = write.load(std::memory_order_relaxed);
-        uint64_t begin = read.load(std::memory_order_acquire);
-        if (end - begin + frames > kRingFrames) {
-            begin += end - begin + frames - kRingFrames;
-            read.store(begin, std::memory_order_release);
-        }
+        const uint64_t end = write.load(std::memory_order_relaxed);
+        const uint64_t begin = read.load(std::memory_order_acquire);
+        const uint64_t used = end >= begin ? (end - begin) : kRingFrames;
+        const size_t free_frames = used < kRingFrames ? static_cast<size_t>(kRingFrames - used) : 0;
+        const size_t take = std::min(frames, free_frames);
         size_t done = 0;
-        while (done < frames) {
+        while (done < take) {
             const size_t at = static_cast<size_t>((end + done) % kRingFrames);
-            const size_t count = std::min(frames - done, kRingFrames - at);
+            const size_t count = std::min(take - done, kRingFrames - at);
             std::copy_n(input + done * 2, count * 2, samples.data() + at * 2);
             done += count;
         }
-        write.store(end + frames, std::memory_order_release);
+        write.store(end + take, std::memory_order_release);
     }
 
     size_t pop(float* output, size_t frames) noexcept
     {
         const uint64_t begin = read.load(std::memory_order_relaxed);
         const uint64_t end = write.load(std::memory_order_acquire);
-        const size_t count = static_cast<size_t>(std::min<uint64_t>(frames, end - begin));
+        const size_t avail = end > begin ? static_cast<size_t>(std::min<uint64_t>(end - begin, kRingFrames)) : 0;
+        const size_t count = std::min(frames, avail);
         size_t done = 0;
         while (done < count) {
             const size_t at = static_cast<size_t>((begin + done) % kRingFrames);

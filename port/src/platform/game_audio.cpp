@@ -216,6 +216,11 @@ std::atomic<unsigned long long> g_custom_left_ms{0};
 std::atomic<unsigned long long> g_custom_change_ms{0};   // the game's track for Custom changed
 constexpr uint32_t kSilentPacket = 24;   // packets shorter than this are the song file's leading silence
 
+inline unsigned long long elapsed_ms(unsigned long long now, unsigned long long then) noexcept
+{
+    return now >= then ? now - then : 0ull;
+}
+
 // Custom's hidden song is at its very end: the game's clock for it counts down to under 0.15 s (read every
 // game tick), or the game has just changed its track. (Its stream can pause for 25 ms or more mid-song.)
 bool custom_song_ending()
@@ -223,8 +228,10 @@ bool custom_song_ending()
     const unsigned long long ms = platform::ticks();
     const unsigned long long read = g_custom_left_ms.load();
     const float left = g_custom_left.load();
-    if (left >= 0.0f && left < 0.5f && ms - read < 1500 && left - (ms - read) / 1000.0f < 0.15f) return true;
-    return ms - g_custom_change_ms.load() < 1500;
+    const unsigned long long age = elapsed_ms(ms, read);
+    if (left >= 0.0f && left < 0.5f && age < 1500 && left - age / 1000.0f < 0.15f) return true;
+    const unsigned long long change = g_custom_change_ms.load();
+    return change && elapsed_ms(ms, change) < 1500;
 }
 // Custom's stream has finished its song (under g_st_mu): it is gone or no longer Custom's, or its last packet
 // was the song file's closing silence. The next song is handed over at once: its first packets must be
@@ -622,7 +629,16 @@ void analyse(Stream& s, uint32_t frames, bool have_crc, uint32_t crc, uint32_t o
 void apply(const Pending& p)
 {
     if (!p.out || !p.frames) return;
-    Stream& s = g_streams[p.key];
+    const auto it = g_streams.find(p.key);
+    if (it == g_streams.end()) {
+        // Stream was already deactivated before this result dequeued; avoid recreating a zombie entry.
+        if (p.dj) {
+            const uint32_t ch = p.out_len / (4 * p.frames) >= 2 ? 2 : 1;
+            safe_zero(reinterpret_cast<void*>(p.out), (std::min)(p.out_len, p.frames * 4u * ch));
+        }
+        return;
+    }
+    Stream& s = it->second;
     if (p.dj) {
         const uint32_t ch = s.ch ? s.ch : 1;
         safe_zero(reinterpret_cast<void*>(p.out), (std::min)(p.out_len, p.frames * 4u * ch));
@@ -674,9 +690,13 @@ extern "C" __attribute__((ms_abi)) std::int32_t hooked_enqueue(void* h, const ui
         }
         if (g_streams.size() > 512) {
             const unsigned long long now_ms = platform::ticks();
+            const uint64_t now_us = clock_us();
             for (auto it = g_streams.begin(); it != g_streams.end();) {
+                const bool stale = it->second.last_ms
+                    ? elapsed_ms(now_ms, it->second.last_ms) > 30000
+                    : (now_us >= it->second.activated_us && now_us - it->second.activated_us > 30000000ull);
                 if (it->first != key && it->first != g_cur_key && it->first != g_next_key &&
-                    !it->second.hold && it->second.last_ms && now_ms - it->second.last_ms > 30000) {
+                    !it->second.hold && stale) {
                     it = g_streams.erase(it);
                 } else {
                     ++it;
@@ -689,8 +709,12 @@ extern "C" __attribute__((ms_abi)) std::int32_t hooked_enqueue(void* h, const ui
         // stream started in that window is a candidate until its first packet shows whether it is a song.
         if (kind == kActivate && h == g_cur_h && g_cur_key && key != g_cur_key && g_custom_playing.load()) {
             const unsigned long long ms = platform::ticks();
-            const float left = g_custom_left.load() - (ms - g_custom_left_ms.load()) / 1000.0f;
-            if (left >= 4.6f && left <= 5.2f && ms - g_custom_left_ms.load() < 1500 && clock_us() - g_cur_last_us < 1000000 &&
+            const unsigned long long left_ms = g_custom_left_ms.load();
+            const unsigned long long age = elapsed_ms(ms, left_ms);
+            const float left = g_custom_left.load() - age / 1000.0f;
+            const uint64_t now_us = clock_us();
+            if (left_ms && left >= 4.6f && left <= 5.2f && age < 1500 &&
+                now_us >= g_cur_last_us && now_us - g_cur_last_us < 1000000 &&
                 g_holds.size() < 64) {
                 Stream& s = g_streams[key];
                 s.hold = true;
@@ -725,10 +749,14 @@ extern "C" __attribute__((ms_abi)) std::int32_t hooked_enqueue(void* h, const ui
     bool queued = false;
     bool hold_this = false;
     std::vector<Stream::Held> flush;
+    bool skipped = false;
     {
         std::lock_guard<std::mutex> lk(g_st_mu);
-        Stream& s = g_streams[key];
-        analyse(s, frames, have_pkt_crc, pkt_crc, out_len);
+        if (!g_on.load(std::memory_order_acquire)) {
+            skipped = true;
+        } else {
+            Stream& s = g_streams[key];
+            analyse(s, frames, have_pkt_crc, pkt_crc, out_len);
         const uint64_t now_us = clock_us();
         const bool silent = in_len < kSilentPacket;
         if (!silent) s.silent_only = false;
@@ -814,7 +842,9 @@ extern "C" __attribute__((ms_abi)) std::int32_t hooked_enqueue(void* h, const ui
             pending_push(h, Pending{key, stream, sequence, s.custom || s.next, s.dj || unknown, out_ptr, frames, out_len});
             queued = true;
         }
+        }
     }
+    if (skipped) return next(h, cmd, total);
     if (!flush.empty()) send_held(h, flush);
     if (hold_this) return 0;   // queued later, by hold_tick
     const std::int32_t hr = next(h, cmd, total);
@@ -1011,6 +1041,8 @@ void game_audio_uninstall()
         g_cur_cursor_set = false;
         g_show_crcs.clear();
         g_show_item = 0;
+        g_index.clear();
+        g_dj_index.clear();
     }
     {
         std::lock_guard<std::mutex> lk(g_ring_mu);
@@ -1041,8 +1073,6 @@ void game_audio_uninstall()
     g_quiet_until = 0;
     g_refill_note_ms = 0;
     g_refills = 0;
-    g_index.clear();
-    g_dj_index.clear();
 }
 
 bool game_audio_installed() { return g_slot != 0; }

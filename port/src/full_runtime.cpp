@@ -275,7 +275,10 @@ struct Runtime {
     void init(std::string config_error);
     explicit Runtime(const std::filesystem::path& folder, const sr_output& out,
                       const platform::AudioOps& sound, const NativeBlock& block);
-    bool can_add() const { return g_engine.station_count() < RadioEngine::kMaxStations; }
+    bool can_add() const
+    {
+        return g_engine.station_count() < std::min<size_t>(RadioEngine::kMaxStations, ids.size());
+    }
     int add_source(fm::Station station, std::string id)
     {
         const int index = g_engine.add_station(std::move(station));
@@ -728,14 +731,16 @@ Runtime::~Runtime()
     remember_position(true);
     music.stop();
     if (menu) menu->close(menu->begin_tick(platform::ticks()));
-    yt_stop();
-    plex_stop();
-    subsonic_stop();
-    spotify_stop();
+    // Stop the playback worker before tearing down providers, loudness, and game audio
+    // so the worker thread cannot call into already-stopped subsystems.
     if (engine_ready) g_engine.stop();
     artwork.stop();
     lyrics.stop();
     level_stop();
+    yt_stop();
+    plex_stop();
+    subsonic_stop();
+    spotify_stop();
     game_audio_uninstall();
     platform::remove_audio_ops(&audio);
 }
@@ -832,26 +837,33 @@ void Runtime::build_sources()
     create_if_missing(data / "plex.txt", "# Plex settings\nserver =\ntoken =\ncache_mb = 2048\n# playlist name or library\n");
     create_if_missing(data / "subsonic.ini", kDefaultSubsonicIni);
     std::vector<fm::Station> stations;
-    std::vector<std::wstring> files = music.scan((links_sources().music_path()).wstring());
-    const std::wstring local = links_sources().music_path().wstring();
+    const size_t max_slots = std::min<size_t>(RadioEngine::kMaxStations, ids.size());
+    auto has_room = [&] { return stations.size() < max_slots; };
+    const std::wstring local = platform::path_text(links_sources().music_path());
+    const std::wstring data_root = platform::path_text(data);
+    std::vector<std::wstring> files = music.scan(local);
     stations.push_back({L"Local Music", "", false, 0});
     ids[0] = "local";
     auto add_app = [&](const wchar_t* name, int media) {
+        if (!has_room()) return;
         stations.push_back({name, "", false, media});
         ids[stations.size() - 1] = media == 1 ? "spotify" : media == 2 ? "apple" : "tidal";
     };
     const bool spotify = g_cfg.spotify && (!g_cfg.hide_uninstalled || streaming_app_installed(1));
+    const bool apple = g_cfg.apple_music;
     const bool tidal = g_cfg.tidal && (!g_cfg.hide_uninstalled || streaming_app_installed(3));
-    if (spotify) add_app(L"Spotify", 1);
-    if (g_cfg.apple_music) add_app(L"Apple Music", 2);
-    if (tidal) add_app(L"TIDAL", 3);
+    // Register all three media app slots up front so toggling them live in the F2
+    // menu works immediately without requiring a game restart; sync_media() hides off slots.
+    add_app(L"Spotify", 1);
+    add_app(L"Apple Music", 2);
+    add_app(L"TIDAL", 3);
     startup_links = links_sources().load_links();
     std::vector<std::string> youtube_urls;
     for (auto station : startup_links) {
         std::string key = native::youtube_key(station.url);
-        if (!can_add()) break;
+        if (!has_room()) break;
         if (station.name.empty()) station.name = platform::widen("YouTube " + std::to_string(youtube_urls.size() + 1));
-        yt_cache_init(platform::path_text(data), g_cfg.yt_cache_mb);
+        yt_cache_init(data_root, g_cfg.yt_cache_mb);
         youtube_slots.push_back(static_cast<int>(stations.size()));
         youtube_urls.push_back(station.url);
         stations.push_back(std::move(station));
@@ -860,48 +872,62 @@ void Runtime::build_sources()
         youtube_status.emplace(key, "Checking");
     }
     auto p = links_sources().plex();
-    p.config.dir = local;
+    p.config.dir = data_root;
     if (p.on()) {
         p.config.server = normalized_server(p.config.server);
         plex_scope = opaque_id("plex:", p.config.server) + ":";
         size_t i = 0;
         for (const std::string& name : p.sources) {
-            if (i++ >= plex_slots.size() || name == "*" || !can_add()) continue;
+            if (i++ >= plex_slots.size() || name == "*" || !has_room()) continue;
             fm::Station s;
             s.name = platform::widen(lower_name(name) == "library" ? std::string("Plex Library") : name);
             s.url = "plex:" + name;
             s.youtube = true;
             stations.push_back(std::move(s));
-            plex_slots[i - 1] = static_cast<int>(stations.size() - 1);
-            ids.back() = "";
+            const size_t slot = stations.size() - 1;
+            plex_slots[i - 1] = static_cast<int>(slot);
+            ids[slot].clear();
         }
     }
     auto sub = links_sources().load_subsonic();
-    sub.dir = local;
+    sub.dir = data_root;
     const auto wanted = subsonic_sources(sub);
     if (sub.on()) {
         subsonic_scope = opaque_id("subsonic:", normalized_server(sub.server)) + ":";
         size_t i = 0;
         for (const auto& wanted_source : wanted) {
-            if (i++ >= subsonic_slots.size() || wanted_source.kind == SubsonicSource::all_playlists || !can_add()) continue;
+            if (i++ >= subsonic_slots.size() || wanted_source.kind == SubsonicSource::all_playlists || !has_room()) continue;
             fm::Station s;
             s.name = platform::widen(wanted_source.name);
             s.url = "subsonic:" + (wanted_source.key.empty() ? "name:" + wanted_source.name : wanted_source.key);
             s.youtube = true;
             stations.push_back(std::move(s));
-            subsonic_slots[i - 1] = static_cast<int>(stations.size() - 1);
-            ids.back() = "";
+            const size_t slot = stations.size() - 1;
+            subsonic_slots[i - 1] = static_cast<int>(slot);
+            ids[slot].clear();
         }
     }
-    level_start(&log_line, platform::path_text(local), {g_cfg.level_songs, g_cfg.level_target, g_cfg.level_album}, files);
+    level_start(&log_line, data_root, {g_cfg.level_songs, g_cfg.level_target, g_cfg.level_album}, files);
+    auto slot_enabled = [&](int idx) -> bool {
+        if (idx < 0 || idx >= static_cast<int>(stations.size())) return false;
+        const int media = stations[idx].media;
+        if (media == 1) return spotify;
+        if (media == 2) return apple;
+        if (media == 3) return tidal;
+        return true;
+    };
     int start = std::clamp(g_cfg.start_station, 0, static_cast<int>(stations.size()) - 1);
     if (!saved_id.empty()) {
         const auto match = std::find(ids.begin(), ids.end(), saved_id);
         if (match != ids.end()) start = static_cast<int>(std::distance(ids.begin(), match));
-        else if (saved_id == "local" || !pending_id.empty() || saved_id.starts_with(plex_scope) || saved_id.starts_with(subsonic_scope)) pending_id = saved_id;
+        else if (saved_id == "local" || !pending_id.empty() ||
+                 (!plex_scope.empty() && saved_id.starts_with(plex_scope)) ||
+                 (!subsonic_scope.empty() && saved_id.starts_with(subsonic_scope)))
+            pending_id = saved_id;
     }
     if (saved_index >= 0 && saved_index < static_cast<int>(stations.size()) && saved_id.empty() &&
         (saved_name.empty() || saved_name == platform::narrow(stations[saved_index].name))) start = saved_index;
+    if (!slot_enabled(start)) start = 0;
     music.start(local, [this](auto paths) {
         level_add_files(paths);
         g_engine.set_files(std::move(paths));
@@ -918,6 +944,7 @@ void Runtime::build_sources()
     g_engine.set_crossfade_ms(g_cfg.crossfade_ms);
     g_engine.set_eq_preset(g_cfg.eq_preset);
     engine_ready = true;
+    sync_media();
     if (!saved_id.empty() && pending_id.empty()) remember(start);
     yt_set_preload(g_cfg.yt_preload, g_cfg.yt_preload_songs, g_cfg.yt_preload_mb);
     if (!youtube_urls.empty() || !startup_links.empty()) {
@@ -966,16 +993,15 @@ void Runtime::build_sources()
 
 void Runtime::sync_media()
 {
+    const bool want_spotify = g_cfg.spotify && (!g_cfg.hide_uninstalled || streaming_app_installed(1));
+    const bool want_apple = g_cfg.apple_music;
+    const bool want_tidal = g_cfg.tidal && (!g_cfg.hide_uninstalled || streaming_app_installed(3));
+    spotify_set_available(want_spotify, want_apple, want_tidal);
     for (size_t index = 0; index < ids.size(); ++index) {
-        const auto id = ids[index];
+        const auto& id = ids[index];
         if (id != "spotify" && id != "apple" && id != "tidal") continue;
-        const int media = id == "spotify" ? 1 : id == "apple" ? 2 : 3;
-        const bool wanted = id == "spotify"
-            ? g_cfg.spotify && (!g_cfg.hide_uninstalled || streaming_app_installed(media))
-            : media == 2 ? g_cfg.apple_music
-            : g_cfg.tidal && (!g_cfg.hide_uninstalled || streaming_app_installed(media));
-        if (wanted) g_engine.set_station_off(static_cast<int>(index), false);
-        else g_engine.set_station_off(static_cast<int>(index), true);
+        const bool wanted = id == "spotify" ? want_spotify : id == "apple" ? want_apple : want_tidal;
+        g_engine.set_station_off(static_cast<int>(index), !wanted);
     }
 }
 
@@ -1009,7 +1035,7 @@ void Runtime::accept_lists()
             station.youtube = true;
             item.slot = add_source(std::move(station), item.id);
         }
-        if (item.slot < 0) continue;
+        if (item.slot < 0 || item.slot >= static_cast<int>(ids.size())) continue;
         if (g_cfg.remember_position && !resume_song.empty() && !item.id.empty() &&
             pending_id == item.id && resume_source == item.id) {
             g_engine.set_resume(item.slot, platform::widen(resume_song), resume_pos);
@@ -1380,6 +1406,7 @@ void Runtime::construct_menu()
     menu_options.paste = clipboard_text;
     menu_options.paste_unavailable = [] { return g_clipboard_unavailable.load(std::memory_order_relaxed); };
     menu_options.config_hooks.applied = [this](const menu::Field& field) { apply(field); };
+    menu_options.config_hooks.game_volume = [this](int value) { controls.set_game_volume(value); };
     menu_options.source_hooks.can_add_source = [this] { return can_add(); };
     menu_options.source_hooks.links_changed = [this] { reconcile_youtube(); };
     menu_options.source_hooks.link_status = [this](const std::string& url) {
@@ -1399,6 +1426,7 @@ void Runtime::construct_menu()
     menu_options.xbox_prompts = [this] { return xbox_prompts.load(std::memory_order_acquire); };
     menu = std::make_unique<MenuHost>(std::move(menu_options));
     controls = fm::input::ControlRouter(&menu->config());
+    controls.set_game_volume(g_cfg.game_radio_volume);
     menu_open = false;
 }
 
@@ -1453,7 +1481,6 @@ void Runtime::take_input(const input::Frame& frame, uint32_t flags)
         skip_request_ms = platform::ticks();
         log_line("custom-radio: track change requested");
     }
-    if (effects.seek_ms) spotify_seek_by(effects.seek_ms);
     if (effects.game_volume_changed) {
         controls.flush_volume(platform::ticks(), true);
     }
