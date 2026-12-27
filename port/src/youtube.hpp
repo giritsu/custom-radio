@@ -23,6 +23,9 @@ inline bool soundcloud_track(const std::string& id)
 }
 // The page yt-dlp reads a song from: a YouTube video, or a SoundCloud track.
 std::string yt_page_url(const std::string& id);
+// A POSIX locale tag (LC_ALL / LC_MESSAGES / LANG, e.g. "zh_TW.UTF-8", "sr_RS@latin") as one of
+// YouTube's own language codes ("zh-TW", "iw", "no", "es-419"...), or empty for English / unknown.
+std::string youtube_lang_code(const std::string& locale_tag);
 
 struct YtTrack {
     std::string id;        // YouTube video id, or "sc-" + a SoundCloud track number

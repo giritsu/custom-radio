@@ -195,7 +195,7 @@ void run()
     unsigned song_id = 0;
     bool launched = false, missing_logged = false, user_paused = false, seen_playing = false;
     int last_want = -1;
-    uint64_t my_pause_at = 0, poll_at = 0, position_at = 0;
+    uint64_t my_pause_at = 0, poll_at = 0, position_at = 0, play_asked_at = 0;
     double position_base = 0;
     bool repeat_enabled = false;
     int repeat_left = 0;
@@ -246,6 +246,7 @@ void run()
         if (activation != current_activation) {
             if (!player.empty() && current_target) {
                 try { bus->command(player, "Pause"); } catch (...) {}
+                my_pause_at = now;
             }
             clear_player();
             current_activation = activation;
@@ -402,7 +403,16 @@ void run()
                 }
             } else if (!user_paused && (!playing || now - my_pause_at < 3000)) {
                 try { bus->command(player, "Play"); } catch (...) {}
+                play_asked_at = now;
             }
+        } else if (want && !user_paused && !playing && now - my_pause_at < 6000 &&
+                   now - play_asked_at >= 700) {
+            // A Play that reaches the player while its own pause is still landing can be dropped:
+            // ask again for a few seconds after Custom's pause only (a pause made in the app is kept).
+            try { bus->command(player, "Play"); } catch (...) {}
+            play_asked_at = now;
+            LOG_MEDIA("media: %s: asked to play again (the last play came while it was still pausing)",
+                      platform::media_target_name(target).c_str());
         } else if (want && seen_playing && !playing && now - my_pause_at >= 3000) {
             // Only a transition after observed playback is an external pause. A delayed Play response
             // must not be misclassified and permanently suppress the request.

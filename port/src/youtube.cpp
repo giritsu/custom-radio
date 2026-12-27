@@ -21,6 +21,7 @@
 #include <mutex>
 #include <new>
 #include <set>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -300,16 +301,7 @@ std::string youtube_lang()
         const char* locale = std::getenv("LC_ALL");
         if (!locale || !*locale) locale = std::getenv("LC_MESSAGES");
         if (!locale || !*locale) locale = std::getenv("LANG");
-        if (!locale) return std::string();
-        std::string tag(locale);
-        tag = tag.substr(0, tag.find_first_of(".@"));
-        std::replace(tag.begin(), tag.end(), '_', '-');
-        std::string value = tag.substr(0, tag.find('-'));
-        if (value == "zh") value = tag.find("TW") != std::string::npos || tag.find("HK") != std::string::npos ||
-                                      tag.find("MO") != std::string::npos ? "zh-Hant" : "zh-Hans";
-        if (value.empty() || value == "en" || value.size() > 8 ||
-            value.find_first_not_of("abcdefghijklmnopqrstuvwxyzHantHans-") != std::string::npos) return std::string();
-        return value;
+        return locale ? youtube_lang_code(locale) : std::string();
     }();
     return lang;
 }
@@ -816,6 +808,81 @@ void setup(std::vector<std::string> urls, std::function<void(int, std::vector<Yt
 }
 
 } // namespace
+
+namespace {
+// yt-dlp accepts only YouTube's own language codes (case-sensitive) and stops with an error on
+// any other (#138): a Windows or POSIX locale has to be matched to one of these or left out.
+constexpr std::string_view kYoutubeLangs[] = {
+    "af", "az", "id", "ms", "bs", "ca", "cs", "da", "de", "et", "en-IN", "en-GB", "en", "es",
+    "es-419", "es-US", "eu", "fil", "fr", "fr-CA", "gl", "hr", "zu", "is", "it", "sw", "lv", "lt",
+    "hu", "nl", "no", "uz", "pl", "pt-PT", "pt", "ro", "sq", "sk", "sl", "sr-Latn", "fi", "sv", "vi",
+    "tr", "be", "bg", "ky", "kk", "mk", "mn", "ru", "sr", "uk", "el", "hy", "iw", "ur", "ar", "fa",
+    "ne", "mr", "hi", "as", "bn", "pa", "gu", "or", "ta", "te", "kn", "ml", "si", "th", "lo", "my",
+    "ka", "am", "km", "zh-CN", "zh-TW", "zh-HK", "ja", "ko"
+};
+
+bool youtube_lang_known(std::string_view code)
+{
+    for (const std::string_view candidate : kYoutubeLangs)
+        if (candidate == code) return true;
+    return false;
+}
+} // namespace
+
+// POSIX locale ("zh_TW.UTF-8", "he_IL.UTF-8", "sr_RS.UTF-8@latin") as one of YouTube's language
+// codes, or empty for English / an unknown language.
+std::string youtube_lang_code(const std::string& locale_tag)
+{
+    std::string body = locale_tag, modifier;
+    if (const size_t at = body.find('@'); at != std::string::npos) {
+        modifier = body.substr(at + 1);
+        body.resize(at);
+    }
+    if (const size_t dot = body.find('.'); dot != std::string::npos) body.resize(dot);
+    for (char& ch : body)
+        if (ch == '_') ch = '-';
+    std::vector<std::string> part;
+    for (size_t at = 0; at <= body.size();) {
+        const size_t dash = std::min(body.find('-', at), body.size());
+        part.push_back(body.substr(at, dash - at));
+        at = dash + 1;
+    }
+    if (part.empty() || part[0].empty()) return {};
+    std::string lang = part[0];
+    for (char& ch : lang) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    std::string script, region;
+    for (size_t i = 1; i < part.size(); ++i) {
+        if (part[i].size() == 4) {
+            script = part[i];
+            for (char& ch : script) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            script[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(script[0])));
+        } else if (part[i].size() == 2 || part[i].size() == 3) {
+            region = part[i];
+            for (char& ch : region) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        }
+    }
+    if (script.empty() && modifier.size() == 5) {
+        std::string mod = modifier;
+        for (char& ch : mod) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (mod == "latin") script = "Latn";
+    }
+    std::string code;
+    if (lang == "zh") {
+        if (region == "HK") code = "zh-HK";
+        else if (region == "TW" || region == "MO" || script == "Hant") code = "zh-TW";
+        else code = "zh-CN";
+    } else if (lang == "he") code = "iw";
+    else if (lang == "nb" || lang == "nn") code = "no";
+    else if (lang == "sr" && script == "Latn") code = "sr-Latn";
+    else if (lang == "pt" && region == "PT") code = "pt-PT";
+    else if (lang == "fr" && region == "CA") code = "fr-CA";
+    else if (lang == "es" && region == "US") code = "es-US";
+    else if (lang == "es" && !region.empty() && region != "ES") code = "es-419";
+    else if (lang == "tl") code = "fil";
+    else code = lang;
+    if (code.empty() || code == "en" || !youtube_lang_known(code)) return {};
+    return code;
+}
 
 void yt_cache_init(const std::wstring& dir, int mb)
 {

@@ -887,28 +887,34 @@ void RadioEngine::worker()
     int order_station = -1;
     Playlist tracks;   // the exact playlist indexed by order, even during concurrent refreshes
     std::wstring current_song;   // the open decoder's identity, even after its file is removed
-    auto reshuffle = [&] {
+    auto reshuffle = [&](bool try_resume = false) {
         const bool remote = stations_[order_station].youtube;
+        const bool shuffle = shuffle_.load();
         order.resize(remote ? (tracks ? tracks->size() : 0) : files_.size());
         for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-        if (shuffle_) std::shuffle(order.begin(), order.end(), rng);
+        if (shuffle) std::shuffle(order.begin(), order.end(), rng);
         order_pos = 0;
-        // Remember song position (#94): start on the remembered song, then carry on with the
-        // rest of the round in order (with shuffle off, the songs nearest after it play next).
-        {
+        // Remember song position (#94): try the saved song when selecting a source or loading its
+        // list, not when wrapping past an unreadable last song. In order, move the cursor without
+        // moving any songs so the round and Previous stay in list order; with shuffle, bring it first.
+        if (try_resume) {
             std::lock_guard<std::mutex> lk(resume_mu_);
             if (resume_station_ == order_station && !resume_song_.empty()) {
                 for (size_t k = 0; k < order.size(); ++k) {
                     const std::wstring key = remote ? (tracks && order[k] < tracks->size() ? widen((*tracks)[order[k]].id) : std::wstring())
                                                     : (order[k] < files_.size() ? files_[order[k]] : std::wstring());
-                    if (key == resume_song_) { std::rotate(order.begin(), order.begin() + k, order.end()); return; }
+                    if (key == resume_song_) {
+                        if (shuffle) std::swap(order[0], order[k]);
+                        else order_pos = k;
+                        return;
+                    }
                 }
                 if (!remote || (tracks && !tracks->empty())) resume_song_.clear();   // not there any more
             }
         }
         // A YouTube station starts on a song that is already downloaded, if there is one, so it
         // plays at once (the rest download while it plays).
-        if (shuffle_ && tracks) {
+        if (shuffle && tracks) {
             const auto& tr = *tracks;
             std::wstring path;
             for (size_t k = 0; k < order.size() && k < 2000; ++k)
@@ -1237,7 +1243,7 @@ void RadioEngine::worker()
             if (src && st != src_station) remember();
             order_station = st;
             tracks = latest;
-            reshuffle();
+            reshuffle(true);
             SourceMemo& m = memo_at(st);
             std::vector<size_t> fresh;
             if (m.valid && m.playlist.lock() == tracks && m.order.size() == order.size() && m.cur_pos < order.size()) {
@@ -1258,7 +1264,7 @@ void RadioEngine::worker()
             m.valid = false;
         } else if (selecting && (shuffle_changed || latest != tracks)) {
             tracks = latest;
-            reshuffle();
+            reshuffle(true);
         }
         if (!src || gen != src_gen || st != src_station) {
             const bool user_change = src && (gen != src_gen || st != src_station);
