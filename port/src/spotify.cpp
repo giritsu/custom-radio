@@ -24,7 +24,7 @@ namespace {
 using platform::MediaMpris;
 using platform::MediaTrack;
 
-enum Command : int { next = 1, previous = 2, shuffle_on = 3, shuffle_off = 4, repeat_off = 5, repeat_on = 100 };
+enum Command : int { next = 1, previous = 2, repeat_off = 5, repeat_on = 100 };
 
 LogFn g_log = nullptr;
 SpotifySelection g_selection;
@@ -40,6 +40,7 @@ std::atomic<bool> g_want_play{false};
 std::atomic<bool> g_direct_volume{false};
 std::atomic<float> g_volume{1.0f};
 std::atomic<int> g_seek_ms{0};
+std::atomic<int> g_shuffle{-1};   // desired MPRIS Shuffle: -1 unknown, 0 off, 1 on
 
 #define LOG_MEDIA(...) do { if (g_log) g_log(__VA_ARGS__); } while (0)
 
@@ -202,6 +203,7 @@ void run()
     uint64_t repeat_jump_at = 0;
     bool changed_direct_volume = false;
     double original_direct_volume = 1.0;
+    int shuffle_applied = -1;
 
     auto clear_player = [&] {
         if (!player.empty()) {
@@ -222,6 +224,7 @@ void run()
         poll_at = position_at = 0;
         position_base = 0;
         repeat_enabled = false;
+        shuffle_applied = -1;
     };
 
     auto publish = [&](int target) {
@@ -307,6 +310,7 @@ void run()
                 last_want = -1;
                 user_paused = seen_playing = false;
                 repeat_enabled = false;
+                shuffle_applied = -1;
                 if (!player.empty()) {
                     LOG_MEDIA("media: %s: using MPRIS player '%s'", platform::media_target_name(target).c_str(), player.c_str());
                     try { platform::media_publish_selected_pid(target, bus->pid(player)); } catch (...) { platform::media_publish_selected_pid(target, 0); }
@@ -368,8 +372,6 @@ void run()
                     if (!bus->command(player, "Next")) LOG_MEDIA("media: %s does not allow Next", player.c_str());
                 } else if (command == previous) {
                     if (!bus->command(player, "Previous")) LOG_MEDIA("media: %s does not allow Previous", player.c_str());
-                } else if (command == shuffle_on || command == shuffle_off) {
-                    if (!bus->set_shuffle(player, command == shuffle_on)) LOG_MEDIA("media: %s exposes no usable MPRIS Shuffle property", player.c_str());
                 } else if (command == repeat_off) {
                     repeat_enabled = false;
                 } else if (command >= repeat_on) {
@@ -380,6 +382,15 @@ void run()
                 }
             } catch (const std::exception& e) { LOG_MEDIA("media: command failed on %s: %s", player.c_str(), e.what()); }
             poll_at = 0;
+        }
+        // Shuffle is state, not a one-shot command: apply it whenever the setting or the
+        // connected player changes, so a toggle made before the player was found is kept.
+        const int wanted_shuffle = g_shuffle.load(std::memory_order_relaxed);
+        if (wanted_shuffle >= 0 && wanted_shuffle != shuffle_applied) {
+            bool applied = false;
+            try { applied = bus->set_shuffle(player, wanted_shuffle == 1); } catch (...) {}
+            if (!applied) LOG_MEDIA("media: %s exposes no usable MPRIS Shuffle property", player.c_str());
+            shuffle_applied = wanted_shuffle;
         }
 
         if (want != last_want) {
@@ -583,7 +594,7 @@ void spotify_set_playing(bool playing) { g_want_play = playing; }
 void spotify_next() { queue(next); }
 void spotify_prev() { queue(previous); }
 void spotify_seek_by(int ms) { g_seek_ms += ms; }
-void spotify_set_shuffle(bool on) { queue(on ? shuffle_on : shuffle_off); }
+void spotify_set_shuffle(bool on) { g_shuffle.store(on ? 1 : 0, std::memory_order_relaxed); }
 void spotify_repeat(bool on, int times) { queue(on ? repeat_on + std::clamp(times, 0, 99) : repeat_off); }
 void spotify_set_direct(bool direct) { g_direct_volume = direct; }
 void spotify_set_volume(float value) { g_volume = std::clamp(value, 0.0f, 1.0f); }

@@ -893,14 +893,15 @@ void RadioEngine::worker()
         for (size_t i = 0; i < order.size(); ++i) order[i] = i;
         if (shuffle_) std::shuffle(order.begin(), order.end(), rng);
         order_pos = 0;
-        // Remember song position (#94): the remembered song goes first, once.
+        // Remember song position (#94): start on the remembered song, then carry on with the
+        // rest of the round in order (with shuffle off, the songs nearest after it play next).
         {
             std::lock_guard<std::mutex> lk(resume_mu_);
             if (resume_station_ == order_station && !resume_song_.empty()) {
                 for (size_t k = 0; k < order.size(); ++k) {
                     const std::wstring key = remote ? (tracks && order[k] < tracks->size() ? widen((*tracks)[order[k]].id) : std::wstring())
                                                     : (order[k] < files_.size() ? files_[order[k]] : std::wstring());
-                    if (key == resume_song_) { std::swap(order[0], order[k]); return; }
+                    if (key == resume_song_) { std::rotate(order.begin(), order.begin() + k, order.end()); return; }
                 }
                 if (!remote || (tracks && !tracks->empty())) resume_song_.clear();   // not there any more
             }
@@ -1083,6 +1084,7 @@ void RadioEngine::worker()
                 src_gen = src_station = -1;
                 order_station = st;   // returning to the previous source now restores its own clock
                 tracks.reset();
+                spotify_set_shuffle(shuffle_.load());   // the player follows the Shuffle setting when picked
                 away_s = clock_skip_s = 0; clock_walk = 0;
                 {
                     std::lock_guard<std::mutex> lk(resume_mu_);
