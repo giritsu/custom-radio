@@ -560,7 +560,8 @@ void analyse(Stream& s, uint32_t frames, bool have_crc, uint32_t crc, uint32_t o
                 // (EOO, 204.32 s, against PICKUP_MAN, 204.38 s) is not Custom's, however close the lengths are.
                 // With the long show (long_show), Custom's only track is that show, so it counts too.
                 bool custom;
-                const bool own = kCatalog[item - 1].station == kCustomSource || (g_show_item && item == g_show_item);
+                const bool show_own = g_show_item && item == g_show_item;
+                const bool own = kCatalog[item - 1].station == kCustomSource || show_own;
                 const int m = own ? is_custom_song(kCatalog[item - 1].seconds) : 0;
                 if (s.custom && s.item == item) custom = true;
                 else if (m == 2) {
@@ -592,6 +593,13 @@ void analyse(Stream& s, uint32_t frames, bool have_crc, uint32_t crc, uint32_t o
                         custom = true;
                         if (g_log) g_log("game-sound: recognized Custom's song by its station (the game's length for it lagged)");
                     }
+                }
+                // Every cloned station plays the same hidden long show. The title reports a
+                // per-station duration only for the station it considers current, so an extra
+                // clone's length can be 0 while it is playing; match the show by its track instead.
+                if (!custom && !s.custom && show_own && g_custom_playing.load()) {
+                    custom = true;
+                    if (g_log) g_log("game-sound: matched Custom's hidden show on an extra station");
                 }
                 if (custom != s.custom && g_log)
                     g_log("game-sound: a stream %s Custom's song (%s, %.1f s)", custom ? "plays" : "no longer plays",
