@@ -100,7 +100,8 @@ bool private_url(const std::string& url)
     return ok;
 }
 
-bool pump_program(platform::StartedProgram& process, std::string& output, const std::atomic<bool>* quit)
+bool pump_program(platform::StartedProgram& process, std::string& output, const std::atomic<bool>* quit,
+                  std::string* errors = nullptr)
 {
     if (process.output < 0 || process.errors < 0) return false;
     for (int fd : {process.output, process.errors}) {
@@ -117,7 +118,7 @@ bool pump_program(platform::StartedProgram& process, std::string& output, const 
         pollfd fds[2] = {{out_open ? process.output : -1, POLLIN | POLLHUP, 0},
                          {err_open ? process.errors : -1, POLLIN | POLLHUP, 0}};
         const int ready = poll(fds, 2, 100);
-        if (ready < 0 && errno != EINTR) break;
+        if (ready < 0 && errno == EINTR) continue;
         if (ready <= 0) continue;
         for (int which = 0; which < 2; ++which) {
             bool& open = which == 0 ? out_open : err_open;
@@ -126,6 +127,8 @@ bool pump_program(platform::StartedProgram& process, std::string& output, const 
                 const ssize_t got = read(fds[which].fd, buffer, sizeof buffer);
                 if (got > 0) {
                     if (which == 0) output.append(buffer, static_cast<size_t>(got));
+                    else if (errors && errors->size() < 2048)
+                        errors->append(buffer, std::min<size_t>(static_cast<size_t>(got), 2048 - errors->size()));
                     continue;
                 }
                 if (got == 0) open = false;
@@ -160,7 +163,25 @@ bool write_all(int fd, const char* data, size_t size)
     return true;
 }
 
-bool program_http_get(const Get& get, std::string* body, const std::wstring& file, unsigned long& status)
+std::string describe_curl_failure(int exit_code, std::string detail)
+{
+    for (char& ch : detail)
+        if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
+    while (!detail.empty() && detail.back() == ' ') detail.pop_back();
+    size_t start = 0;
+    while (start < detail.size() && detail[start] == ' ') ++start;
+    detail.erase(0, start);
+    if (detail.size() > 300) detail.resize(300);
+    // curl prefixes its stderr with "curl: (N) "; the exit code is already reported.
+    const size_t prefix = detail.find(") ");
+    if (detail.rfind("curl: (", 0) == 0 && prefix != std::string::npos) detail.erase(0, prefix + 2);
+    std::string text = exit_code >= 0 ? "curl exit " + std::to_string(exit_code) : std::string("curl");
+    if (!detail.empty()) text += ": " + detail;
+    return text;
+}
+
+bool program_http_get(const Get& get, std::string* body, const std::wstring& file, unsigned long& status,
+                      std::string* error)
 {
     status = 0;
     if (!platform::host_programs_available()) return false;
@@ -203,6 +224,7 @@ bool program_http_get(const Get& get, std::string* body, const std::wstring& fil
     if (get.follow_redirects) {
         args.insert(args.end(), {"-L", "--max-redirs", "4", "--proto-redir", "=https"});
     }
+    if (get.no_proxy) args.insert(args.end(), {"--noproxy", "*"});
     if (get.lan_any_certificate && private_url(url)) args.push_back("-k");
     args.insert(args.end(), {"-o", target.string(), "-w", "%{http_code} %{exitcode}"});
     int input_pipe[2] = {-1, -1};
@@ -225,8 +247,8 @@ bool program_http_get(const Get& get, std::string* body, const std::wstring& fil
     write_all(input_pipe[1], config.data(), config.size());
     pthread_sigmask(SIG_SETMASK, &old, nullptr);
     close(input_pipe[1]);
-    std::string output;
-    const bool finished = pump_program(process, output, get.quit);
+    std::string output, errors;
+    const bool finished = pump_program(process, output, get.quit, &errors);
     platform::close_started(process);
     if (finished) {
         const size_t first = output.find_first_of("0123456789");
@@ -237,8 +259,15 @@ bool program_http_get(const Get& get, std::string* body, const std::wstring& fil
                                                                 : output.find_first_of("0123456789", next);
             const long curl_exit = ec_digits == std::string::npos
                 ? -1 : std::strtol(output.c_str() + ec_digits, nullptr, 10);
-            if (curl_exit != 0) status = 0;
+            if (curl_exit != 0) {
+                status = 0;
+                if (error) *error = describe_curl_failure(static_cast<int>(curl_exit), std::move(errors));
+            }
+        } else if (error) {
+            *error = "curl wrote no status";
         }
+    } else if (error) {
+        *error = (get.quit && get.quit->load(std::memory_order_acquire)) ? "cancelled" : "curl could not be started";
     }
     if (status != 200) { // only complete 2xx responses reach callers
         if (body) {
@@ -293,11 +322,12 @@ int progress(void* opaque, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
 
 } // namespace
 
-unsigned long http_get(const Get& get, std::string* body, const std::wstring& file)
+unsigned long http_get(const Get& get, std::string* body, const std::wstring& file, std::string* error)
 {
+    if (error) error->clear();
     if (platform::host_programs_available()) {
         unsigned long status = 0;
-        if (program_http_get(get, body, file, status)) return status;
+        if (program_http_get(get, body, file, status, error)) return status;
     }
     static std::once_flag once;
     std::call_once(once, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
@@ -307,13 +337,19 @@ unsigned long http_get(const Get& get, std::string* body, const std::wstring& fi
     const fs::path destination = file.empty() ? fs::path() : platform::path(file);
     FILE* output = nullptr;
     if (!file.empty()) output = std::fopen(destination.c_str(), "wb");
-    if (!file.empty() && !output) return 0;
+    if (!file.empty() && !output) {
+        if (error) *error = "couldn't create the file (disk full or no permission?)";
+        return 0;
+    }
 
     CURL* curl = curl_easy_init();
     if (!curl) {
         if (output) { std::fclose(output); std::error_code ec; fs::remove(destination, ec); }
+        if (error) *error = "curl could not start";
         return 0;
     }
+    char error_buf[CURL_ERROR_SIZE] = {};
+    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, error_buf);
     Receive receive_data{&get, body, output, curl};
     const std::string agent = platform::narrow(get.agent ? get.agent : L"GTA6CustomRadio/1.0");
     curl_easy_setopt(curl, CURLOPT_URL, get.url.c_str());
@@ -323,6 +359,7 @@ unsigned long http_get(const Get& get, std::string* body, const std::wstring& fi
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, get.follow_redirects ? 1L : 0L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 4L);
     if (get.follow_redirects) curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+    if (get.no_proxy) curl_easy_setopt(curl, CURLOPT_PROXY, "");
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 8000L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, static_cast<long>(std::max(1, get.receive_ms / 1000)));
@@ -364,6 +401,10 @@ unsigned long http_get(const Get& get, std::string* body, const std::wstring& fi
     bool ok = result == CURLE_OK && !(get.quit && get.quit->load(std::memory_order_acquire));
     if (output && std::fclose(output) != 0) ok = false;
     if (!ok) {
+        if (error && error->empty()) {
+            *error = describe_curl_failure(result == CURLE_OK ? -1 : static_cast<int>(result),
+                                           result == CURLE_OK ? std::string() : std::string(error_buf));
+        }
         if (body) body->clear();
         if (output) { std::error_code ec; fs::remove(destination, ec); }
         return 0;

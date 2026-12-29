@@ -102,6 +102,10 @@ impl Snapshot {
     pub fn pad_buttons(&self) -> u16 {
         self.packet.pad
     }
+
+    pub fn now_ms(&self) -> u64 {
+        self.packet.now_ms
+    }
 }
 
 pub fn start(services: &Services) {

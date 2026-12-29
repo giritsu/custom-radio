@@ -31,6 +31,7 @@ constexpr std::uint32_t ST_ASSET = 0x360;
 constexpr std::uint32_t ST_GENRE = 0x380;
 constexpr std::uint32_t AS_OFF = 0x700;
 constexpr std::uint32_t AS_MAX = 0x400;
+constexpr std::uint32_t kWheelWindow = 112;
 
 // Verified title call sites from the reference receiver and radio lock.
 constexpr std::uint64_t RADIO_LOCK = 0x4B40;
@@ -182,6 +183,7 @@ struct ReceiverState {
     bool ours = false;
     bool powered = false;
     bool definitely_other = false;
+    int station = -1;
 };
 
 struct Candidate {
@@ -235,7 +237,7 @@ std::uint32_t genreHash(const char* name)
     return h;
 }
 
-struct CloneStorage { alignas(16) std::uint8_t bytes[0x1000]; };
+struct CloneStorage { alignas(16) std::uint8_t bytes[0x2000]; };
 struct UiStorage { alignas(16) std::uint8_t bytes[0x4000]; };
 
 class Controller {
@@ -312,9 +314,11 @@ public:
             ReceiverState receiver = receiverState(b, vehicle);
             const bool ours = selected && (receiver.known ? receiver.ours : true);
             vehicleSelected = ours;
+            lastVehicleStation = receiver.station >= 0 ? receiver.station : 0;
             lastVehicle = vehicle;
             haveLastVehicle = ours;
             out.selected = ours ? 1u : 0u;
+            out.station_index = ours ? static_cast<std::uint32_t>(lastVehicleStation) : 0u;
             out.entity_lo = vehicle.lo;
             out.entity_hi = vehicle.hi;
             if (ours) {
@@ -339,6 +343,7 @@ public:
                 haveLastVehicle = false;
                 vehicleSelected = false;
             } else if (vehicleSelected && receiver.powered && haveListener) {
+                if (receiver.station >= 0) lastVehicleStation = receiver.station;
                 Vec3 position{};
                 if (nativeCoords(b, vehicle, position)) {
                     const float d = distance(listener, position);
@@ -364,6 +369,7 @@ public:
         if (source) {
             out.valid = out.selected = out.powered = 1;
             out.interior = 0;
+            out.station_index = source->car ? static_cast<std::uint32_t>(std::max(0, lastVehicleStation)) : 0u;
             out.entity_lo = source->entity.lo;
             out.entity_hi = source->entity.hi;
             out.x = source->position.x;
@@ -387,14 +393,69 @@ public:
         }
     }
 
-    std::uint64_t stationAddress() const
+    std::uint64_t stationAddress() const { return stationAddressAt(0); }
+    std::uint64_t settingsAddress() const { return settingsAddressAt(0); }
+    std::uint64_t stationAddressAt(std::size_t index) const
     {
-        return registered ? cloneAddress : 0;
+        return registered && index < stationCount ? cloneAddresses[index] : 0;
     }
-    std::uint64_t settingsAddress() const
+    std::uint64_t settingsAddressAt(std::size_t index) const
     {
-        const std::uint64_t station = stationAddress();
+        const std::uint64_t station = stationAddressAt(index);
         return station ? station + AS_OFF : 0;
+    }
+    std::size_t stationCountNow() const { return stationCount; }
+    std::uint32_t stationHashAt(std::size_t index) const
+    {
+        return index < stationCount ? stationHashes[index] : 0;
+    }
+    void setStations(const std::uint32_t* hashes, const std::uint8_t* visible, std::size_t count)
+    {
+        if (!hashes || !visible || count == 0 || count > kMaxStations || hashes[0] != kCustomHash) return;
+        if (count == stationCount) {
+            bool same = true;
+            for (std::size_t i = 0; i < count; ++i)
+                same &= hashes[i] == stationHashes[i] && (visible[i] != 0) == stationVisible[i];
+            if (same) return;
+        }
+        if (registered) {
+            bool prefix = count >= stationCount;
+            for (std::size_t i = 0; i < stationCount && prefix; ++i)
+                prefix = hashes[i] == stationHashes[i];
+            if (!prefix) return;   // changes while running need a restart
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            const bool nowVisible = visible[i] != 0;
+            if (i < stationCount && hashes[i] == stationHashes[i]) {
+                if (stationVisible[i] != nowVisible) {
+                    stationVisible[i] = nowVisible;
+                    registered = false;   // hide/show clones live
+                }
+                continue;
+            }
+            stationHashes[i] = hashes[i];
+            stationVisible[i] = nowVisible;
+            stationBuilt[i] = false;
+            cloneAddresses[i] = 0;
+            clones[i].reset();
+        }
+        stationCount = count;
+        if (registered) registered = false;   // re-run publication for new stations
+    }
+    void setStationGenres(const char* const* names, std::size_t count)
+    {
+        const std::size_t limit = std::min(count, kMaxStations - 1);
+        for (std::size_t i = 0; i < limit; ++i) {
+            const std::string next = names && names[i] ? names[i] : "";
+            if (stationGenreNames[i + 1] != next) {
+                stationGenreNames[i + 1] = next;
+                stationGenreResolved[i + 1] = false;
+            }
+        }
+        for (std::size_t i = limit + 1; i < kMaxStations; ++i) {
+            stationGenreNames[i].clear();
+            stationGenreResolved[i] = false;
+        }
     }
 
 private:
@@ -403,12 +464,24 @@ private:
         std::uint32_t selected = 0, powered = 0, interior = 0, no_radio = 0, kind = 0;
         bool operator==(const DiagState&) const = default;
     };
+    static constexpr std::size_t kMaxStations = 90;
     std::array<std::uint64_t, NATIVE_COUNT> hashes{};
     bool nativesResolved = false;
     DiagState lastDiag{};
-    std::unique_ptr<CloneStorage> clone;
+    std::array<std::unique_ptr<CloneStorage>, kMaxStations> clones;
+    std::array<std::uint32_t, kMaxStations> stationHashes{{kCustomHash}};
+    std::array<bool, kMaxStations> stationVisible{{true}};
+    std::array<std::uint64_t, kMaxStations> cloneAddresses{};
+    std::array<bool, kMaxStations> stationBuilt{};
+    std::array<std::string, kMaxStations> stationGenreNames;
+    std::array<std::uint64_t, kMaxStations> stationGenreWanted{};
+    std::array<bool, kMaxStations> stationGenreResolved{};
+    struct GenreCacheEntry { std::uint32_t hash = 0; std::uint64_t pointer = 0; };
+    std::array<GenreCacheEntry, 64> genreCache{};
+    std::size_t genreCacheNext = 0;
+    std::size_t stationCount = 1;
+    std::uint64_t templateSource = 0;
     std::unique_ptr<UiStorage> ui;
-    bool built = false;
     bool registered = false;
     std::uint64_t cloneAddress = 0;
     unsigned genreCheck = 0;
@@ -424,6 +497,7 @@ private:
     Entity lastVehicle{};
     bool haveLastVehicle = false;
     bool vehicleSelected = false;
+    int lastVehicleStation = 0;
 
     Entity bikeChecked{};
     bool bike = false;
@@ -522,23 +596,39 @@ private:
         return value >= 0 && value <= 1024 ? value : -1;
     }
 
+    int stationForHash(std::uint32_t hash) const
+    {
+        if (hash == 0) return -1;
+        for (std::size_t i = 0; i < stationCount; ++i)
+            if (stationHashes[i] == hash) return static_cast<int>(i);
+        return -1;
+    }
+
+    int stationForClone(std::uint64_t address) const
+    {
+        if (!address) return -1;
+        for (std::size_t i = 0; i < stationCount; ++i)
+            if (cloneAddresses[i] == address) return static_cast<int>(i);
+        return -1;
+    }
+
     bool playerSelected(const NativeBlock& b) const
     {
         // The reference uses the player's tuner, not the manager's transient
         // current pointer: that pointer can remain on Custom after radio-off.
         if (const auto h = scalar(b, PLAYER_STATION_HASH, nullptr, 0)) {
-            return static_cast<std::uint32_t>(*h) == kCustomHash;
+            return stationForHash(static_cast<std::uint32_t>(*h)) >= 0;
         }
-        if (manager && cloneAddress) {
+        if (manager) {
             if (const auto current = ptr(b, manager + O_CUR)) {
-                return *current == cloneAddress;
+                return stationForClone(*current) >= 0;
             }
         }
         const auto index = scalar(b, PLAYER_STATION_INDEX, nullptr, 0);
         if (index && *index < 256) {
             const std::uint64_t arg = *index;
             if (const auto h = scalar(b, STATION_NAME, &arg, 1)) {
-                return static_cast<std::uint32_t>(*h) == kCustomHash;
+                return stationForHash(static_cast<std::uint32_t>(*h)) >= 0;
             }
         }
         return false;
@@ -558,7 +648,8 @@ private:
         const auto station = ptr(b, *receiver + 0x1c0);
         if (!station) return state;
         state.known = true;
-        state.ours = *station == cloneAddress;
+        state.station = stationForClone(*station);
+        state.ours = state.station >= 0;
         state.definitely_other = !state.ours;
         if (!state.ours) return state;
         std::uint8_t enabled = 0;
@@ -577,9 +668,12 @@ private:
         state.known = station.has_value() || powered.has_value() || tuned.has_value();
         const std::uint32_t st_hash = station ? static_cast<std::uint32_t>(*station) : 0u;
         const std::uint32_t tuned_hash = tuned ? static_cast<std::uint32_t>(*tuned) : 0u;
-        state.ours = (st_hash == kCustomHash) || (st_hash == 0u && tuned_hash == kCustomHash);
-        state.definitely_other = (st_hash != 0u && st_hash != kCustomHash) ||
-                                 (st_hash == 0u && tuned_hash != 0u && tuned_hash != kCustomHash);
+        const int by_station = stationForHash(st_hash);
+        const int by_tuned = st_hash == 0u ? stationForHash(tuned_hash) : -1;
+        state.station = by_station >= 0 ? by_station : by_tuned;
+        state.ours = state.station >= 0;
+        state.definitely_other = (st_hash != 0u && stationForHash(st_hash) < 0) ||
+                                 (st_hash == 0u && tuned_hash != 0u && stationForHash(tuned_hash) < 0);
         // The reference determines an active player's receiver with this native.
         // Do not additionally gate it on the borrowed direct sound helper.
         state.powered = powered.value_or(false);
@@ -595,6 +689,7 @@ private:
         const bool direct_ours = direct.ours && !native.definitely_other;
         const bool native_ours = native.ours && !direct.definitely_other;
         result.ours = direct_ours || native_ours;
+        result.station = direct_ours ? direct.station : native_ours ? native.station : -1;
         result.definitely_other = !result.ours && (direct.definitely_other || native.definitely_other);
         // Never combine `ours` from one source with `powered` from a source that
         // reports a different station, while still allowing direct-clone identity
@@ -732,17 +827,29 @@ private:
         return asset && readValue(b, *asset + 8, hash) ? hash : 0;
     }
 
-    bool customOnWheel(const NativeBlock& b, std::uint64_t object) const
+    bool stationsOnWheel(const NativeBlock& b, std::uint64_t object) const
     {
-        if (!built || !cloneAddress) return false;
+        if (!cloneAddress) return false;
         std::uint32_t wheel = 0;
-        if (!readValue(b, object + O_WHEEL, wheel) || wheel == 0 || wheel > 64) return false;
-        const std::uint64_t wanted = cloneAddress;
-        for (std::uint32_t i = 0; i < wheel; ++i) {
-            const auto station = ptr(b, object + O_LIST + 8ull*i);
-            if (station && *station == wanted) return true;
+        if (!readValue(b, object + O_WHEEL, wheel) || wheel == 0 || wheel > kWheelWindow) return false;
+        std::array<std::uint64_t, 256> on{};
+        if (!rd(b, object + O_LIST, on.data(), 8ull * wheel)) return false;
+        std::array<bool, kMaxStations> seen{};
+        for (std::uint32_t j = 0; j < wheel; ++j) {
+            const std::uint64_t station = on[j];
+            if (!station) continue;
+            for (std::size_t i = 0; i < stationCount; ++i) {
+                if (station != cloneAddresses[i]) continue;
+                if (!stationVisible[i]) return false;   // a hidden station must not stay in the wheel
+                seen[i] = true;
+                break;
+            }
         }
-        return false;
+        for (std::size_t i = 0; i < stationCount; ++i) {
+            if (!cloneAddresses[i]) return false;
+            if (stationVisible[i] && !seen[i]) return false;
+        }
+        return true;
     }
 
     bool isGenre(const NativeBlock& b, std::uint64_t address) const
@@ -757,7 +864,7 @@ private:
         if (templateGenre && isGenre(b, templateGenre)) return templateGenre;
         std::uint32_t wheel = 0;
         if (!readValue(b, manager + O_WHEEL, wheel)) return 0;
-        for (std::uint32_t i = 0; i < wheel && i < 64; ++i) {
+        for (std::uint32_t i = 0; i < wheel && i < kWheelWindow; ++i) {
             const auto station = ptr(b, manager + O_LIST + 8ull*i);
             if (!station) continue;
             const auto genre = ptr(b, *station + ST_GENRE);
@@ -806,9 +913,33 @@ private:
         if (from) genreWanted = findGenre(b, from, genreTarget);
     }
 
-    bool buildClone(const NativeBlock& b, std::uint64_t source)
+    // Genre object a station of yours carries: "" / none / any = no genre; a specific
+    // world_genre resolves to the game's RADIO_GENRE_<name> object (cached per hash).
+    std::uint64_t resolveStationGenre(const NativeBlock& b, std::size_t index)
     {
-        if (!clone) clone.reset(new (std::nothrow) CloneStorage{});
+        const std::string& own = index < stationGenreNames.size() ? stationGenreNames[index] : std::string{};
+        std::string configured = own.empty() ? fm::g_cfg.world_genre : own;
+        for (char& ch : configured)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (!fm::g_cfg.wheel_mode || !fm::game_audio_installed() || configured.empty() ||
+            configured == "none" || configured == "off" || configured == "0" || configured == "any")
+            return 0;
+        const std::uint32_t hash = genreHash(configured.c_str());
+        for (const auto& entry : genreCache)
+            if (entry.hash == hash && entry.pointer) return entry.pointer;
+        const std::uint64_t from = knownGenre(b);
+        const std::uint64_t found = from ? findGenre(b, from, hash) : 0;
+        if (found && hash) {
+            genreCache[genreCacheNext++ % genreCache.size()] = {hash, found};
+        }
+        return found;
+    }
+
+    bool buildClone(const NativeBlock& b, std::uint64_t source, std::size_t index)
+    {
+        if (index >= stationCount) return false;
+        if (!clones[index]) clones[index].reset(new (std::nothrow) CloneStorage{});
+        CloneStorage* clone = clones[index].get();
         if (!clone) return false;
         std::memset(clone->bytes, 0, sizeof clone->bytes);
         if (!rd(b, source, clone->bytes, ST_SIZE)) return false;
@@ -901,7 +1032,8 @@ private:
             if (settings[i] == 0x10 && settings[i+2] == 0xa0 && settings[i+3] == 0xaa &&
                 settings[i+4] == 0xaa) { length = i; break; }
         }
-        std::memcpy(settings + 8, &kCustomHash, 4);
+        const std::uint32_t hash = stationHashes[index];
+        std::memcpy(settings + 8, &hash, 4);
         if (length > 0x48) {
             std::memset(settings + 0x3c, 0, 4);
             std::memset(settings + 0x40, 0, length - 0x40);
@@ -910,15 +1042,24 @@ private:
         std::memcpy(clone->bytes + AS_OFF, settings, length);
         const std::uint64_t cloneAsset = destination + AS_OFF;
         std::memcpy(clone->bytes + ST_ASSET, &cloneAsset, 8);
-        resolveGenre(b);
-        std::memcpy(clone->bytes + ST_GENRE, &genreWanted, 8);
+        std::uint64_t genre = 0;
+        if (index == 0) {
+            resolveGenre(b);
+            genre = genreWanted;
+        } else {
+            genre = resolveStationGenre(b, index);
+            stationGenreWanted[index] = genre;
+            stationGenreResolved[index] = true;
+        }
+        std::memcpy(clone->bytes + ST_GENRE, &genre, 8);
         if (!wr(b, destination, clone->bytes, sizeof clone->bytes)) return false;
-        cloneAddress = destination;
-        built = true;
+        cloneAddresses[index] = destination;
+        stationBuilt[index] = true;
+        if (index == 0) cloneAddress = destination;
         return true;
     }
 
-    bool uiEntry(const NativeBlock& b)
+    bool uiEntry(const NativeBlock& b, std::uint32_t hash)
     {
         const auto tableValue = ptr(b, manager + O_TAB);
         std::uint16_t count = 0, capacity = 0;
@@ -932,17 +1073,17 @@ private:
         const std::uint64_t logo = 0;
         for (std::uint16_t i = 0; i < count; ++i) {
             std::uint32_t key = 0;
-            if (!readValue(b, table + i*0x18ull, key) || key != kCustomHash) continue;
+            if (!readValue(b, table + i*0x18ull, key) || key != hash) continue;
             const std::uint64_t at = table + i*0x18ull;
             std::uint8_t old[0x18]{};
             if (!rd(b, at, old, sizeof old)) return false;
-            if (writeValue(b, at + 4, kCustomHash) && writeValue(b, at + 8, logo)) return true;
+            if (writeValue(b, at + 4, hash) && writeValue(b, at + 8, logo)) return true;
             (void)wr(b, at, old, sizeof old);
             return false;
         }
         std::uint8_t record[0x18]{};
-        std::memcpy(record, &kCustomHash, 4);
-        std::memcpy(record + 4, &kCustomHash, 4);
+        std::memcpy(record, &hash, 4);
+        std::memcpy(record + 4, &hash, 4);
         std::memcpy(record + 8, &logo, 8);
         const std::uint16_t newCount = static_cast<std::uint16_t>(count + 1);
         if (capacity > count) {
@@ -988,7 +1129,7 @@ private:
         if (registerDelay) { --registerDelay; return; }
         const auto object = ptr(b, b.base + kRadioPtrRva);
         if (!object) { registerDelay = 15; return; }
-        if (registered && *object == manager && customOnWheel(b, *object)) {
+        if (registered && *object == manager && stationsOnWheel(b, *object)) {
             if (++genreCheck >= 120) {
                 genreCheck = 0;
                 const auto beforeTarget = genreTarget;
@@ -1006,6 +1147,16 @@ private:
                 } else if (genreWanted && readValue(b, cloneAddress + ST_GENRE, current) &&
                            current != genreWanted) {
                     (void)writeValue(b, cloneAddress + ST_GENRE, genreWanted);
+                }
+                for (std::size_t i = 1; i < stationCount; ++i) {
+                    if (!stationBuilt[i] || !cloneAddresses[i]) continue;
+                    const std::uint64_t wanted = resolveStationGenre(b, i);
+                    std::uint64_t have = 0;
+                    if (readValue(b, cloneAddresses[i] + ST_GENRE, have) && have != wanted &&
+                        writeValue(b, cloneAddresses[i] + ST_GENRE, wanted)) {
+                        stationGenreWanted[i] = wanted;
+                        stationGenreResolved[i] = true;
+                    }
                 }
             }
             return;
@@ -1029,13 +1180,13 @@ private:
         const auto confirmed = ptr(b, b.base + kRadioPtrRva);
         if (!confirmed || *confirmed != *object) { registerDelay = 15; return; }
         manager = *object;
-        if (customOnWheel(b, manager)) {
+        if (stationsOnWheel(b, manager)) {
             registered = true;
             return;
         }
         std::uint32_t count = 0, wheel = 0;
         if (!readValue(b, manager + O_COUNT, count) || !readValue(b, manager + O_WHEEL, wheel) ||
-            count < 100 || count > 250 || wheel < 22 || wheel > 40 || wheel >= count) {
+            count < 100 || count > 250 || wheel < 22 || wheel > kWheelWindow || wheel >= count) {
             registerDelay = 120;
             if (!unavailableLogged) {
                 unavailableLogged = true;
@@ -1045,7 +1196,7 @@ private:
         }
         std::array<std::uint64_t, 256> list{};
         if (!rd(b, manager + O_LIST, list.data(), 8ull*(count + 1))) { registerDelay = 60; return; }
-        if (!built) {
+        if (!templateSource) {
             const std::uint64_t current = ptr(b, manager + O_CUR).value_or(0);
             std::uint64_t source = 0;
             for (std::uint32_t i = 1; i < wheel && !source; ++i) {
@@ -1067,12 +1218,43 @@ private:
                 }
                 return;
             }
-            if (!buildClone(b, source)) { registerDelay = 60; return; }
+            templateSource = source;
         }
-        const std::uint64_t custom = cloneAddress;
-        for (std::uint32_t i = 0; i < count; ++i) {
-            if (list[i] == custom) {
-                // Temporarily outside the wheel (e.g. mission/cutscene restriction); defer
+        for (std::size_t i = 0; i < stationCount; ++i) {
+            if (!stationBuilt[i] && !buildClone(b, templateSource, i)) {
+                registerDelay = 60;
+                return;
+            }
+        }
+        for (std::size_t i = 0; i < stationCount; ++i) {
+            const std::uint64_t address = cloneAddresses[i];
+            if (!address) { registerDelay = 60; return; }
+            if (!stationVisible[i]) {
+                std::uint32_t at = count;
+                for (std::uint32_t j = 0; j < count; ++j)
+                    if (list[j] == address) { at = j; break; }
+                if (at < count) {
+                    const bool onWheel = at < wheel;
+                    for (std::uint32_t j = at; j + 1 < count; ++j) list[j] = list[j + 1];
+                    list[count - 1] = 0;
+                    const std::uint32_t newCount = count - 1, newWheel = onWheel ? wheel - 1 : wheel;
+                    const std::uint8_t one = 1;
+                    const bool ok = wr(b, manager + O_LIST, list.data(), 8ull * count) &&
+                                    writeValue(b, manager + O_COUNT, newCount) &&
+                                    writeValue(b, manager + O_WHEEL, newWheel) &&
+                                    wr(b, manager + O_CHANGE, &one, 1);
+                    if (!ok) { registerDelay = 30; return; }
+                    count = newCount;
+                    wheel = newWheel;
+                    logLine(b, "Custom Radio: station removed from the radio wheel");
+                }
+                continue;
+            }
+            std::uint32_t at = count;
+            for (std::uint32_t j = 0; j < count; ++j)
+                if (list[j] == address) { at = j; break; }
+            if (at >= wheel && at < count) {
+                // Temporarily outside the wheel (mission/cutscene restriction); defer
                 // rather than permanently closing registration for the rest of the session.
                 registerDelay = 60;
                 if (!unavailableLogged) {
@@ -1082,29 +1264,48 @@ private:
                 return;
             }
         }
-        const std::uint32_t newCount = count + 1, newWheel = wheel + 1;
-        const std::uint8_t one = 1;
-        const bool inserted = wr(b, manager + O_LIST + 8ull*(wheel + 1), &list[wheel], 8ull*(count - wheel)) &&
-                              writeValue(b, manager + O_COUNT, newCount) &&
-                              writeValue(b, manager + O_LIST + 8ull*wheel, custom) &&
-                              writeValue(b, manager + O_WHEEL, newWheel) &&
-                              wr(b, manager + O_CHANGE, &one, 1);
-        if (!inserted || !uiEntry(b)) {
-            rollbackList(b, list, count, wheel);
-            registerDelay = 120;
-            if (!unavailableLogged) {
-                unavailableLogged = true;
-                logLine(b, "Custom Radio: station publication failed; registry restored");
+        for (std::size_t i = 0; i < stationCount; ++i) {
+            if (!stationVisible[i]) continue;
+            const std::uint64_t address = cloneAddresses[i];
+            bool listed = false;
+            for (std::uint32_t j = 0; j < count; ++j) listed = listed || list[j] == address;
+            if (listed) continue;
+            if (wheel >= kWheelWindow || count >= 250) {
+                registerDelay = 60;
+                if (!unavailableLogged) {
+                    unavailableLogged = true;
+                    logLine(b, "Custom Radio: no room on the radio wheel for another station");
+                }
+                return;
             }
-            return;
+            const auto before = list;
+            for (std::uint64_t j = count; j > wheel; --j) list[j] = before[j - 1];
+            list[wheel] = address;
+            const std::uint32_t newCount = count + 1, newWheel = wheel + 1;
+            const std::uint8_t one = 1;
+            const bool inserted = wr(b, manager + O_LIST, list.data(), 8ull*newCount) &&
+                                  writeValue(b, manager + O_COUNT, newCount) &&
+                                  writeValue(b, manager + O_WHEEL, newWheel) &&
+                                  wr(b, manager + O_CHANGE, &one, 1);
+            if (!inserted || !uiEntry(b, stationHashes[i])) {
+                rollbackList(b, before, count, wheel);
+                registerDelay = 120;
+                if (!unavailableLogged) {
+                    unavailableLogged = true;
+                    logLine(b, "Custom Radio: station publication failed; registry restored");
+                }
+                return;
+            }
+            count = newCount;
+            wheel = newWheel;
         }
         registered = true;
         if (!injectLogged) {
             injectLogged = true;
-            char message[160];
+            char message[200];
             std::snprintf(message, sizeof message,
-                          "Custom Radio: cloned station registered (wheel %u, total %u, DANCE genre %s)",
-                          newWheel, newCount, genreWanted ? "attached" : "unavailable");
+                          "Custom Radio: cloned stations registered (wheel %u, total %u, %zu station(s), DANCE genre %s)",
+                          wheel, count, stationCount, genreWanted ? "attached" : "unavailable");
             logLine(b, message);
         }
     }
@@ -1139,4 +1340,29 @@ extern "C" std::uint64_t radio_controller_station(void* handle)
 extern "C" std::uint64_t radio_controller_settings(void* handle)
 {
     return handle ? static_cast<Controller*>(handle)->settingsAddress() : 0;
+}
+
+extern "C" void radio_controller_set_stations(void* handle, const std::uint32_t* hashes,
+                                             const std::uint8_t* visible, std::size_t count)
+{
+    if (handle && hashes && visible) static_cast<Controller*>(handle)->setStations(hashes, visible, count);
+}
+extern "C" void radio_controller_set_station_genres(void* handle, const char* const* names, std::size_t count)
+{
+    if (handle) static_cast<Controller*>(handle)->setStationGenres(names, count);
+}
+
+extern "C" std::size_t radio_controller_station_count(void* handle)
+{
+    return handle ? static_cast<Controller*>(handle)->stationCountNow() : 0;
+}
+
+extern "C" void radio_controller_station_entry(void* handle, std::size_t index, std::uint32_t* hash,
+                                               std::uint64_t* station, std::uint64_t* settings)
+{
+    if (!handle) return;
+    auto* controller = static_cast<Controller*>(handle);
+    if (hash) *hash = controller->stationHashAt(index);
+    if (station) *station = controller->stationAddressAt(index);
+    if (settings) *settings = controller->settingsAddressAt(index);
 }

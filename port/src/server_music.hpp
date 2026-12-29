@@ -33,10 +33,12 @@ struct Get {
     int receive_ms = 60000;                     // longest wait for the server to send something
     const std::atomic<bool>* quit = nullptr;    // gives up when set
     bool follow_redirects = false;              // public tool downloads only; APIs must not forward credentials
+    bool no_proxy = false;                      // ignore the environment's proxy settings (fallback attempt)
 };
 // GET: the answer into *body, or (file set) into that file. Returns the HTTP status (0 = no answer, or it
-// broke off). Never logs: addresses can hold credentials.
-unsigned long http_get(const Get& get, std::string* body, const std::wstring& file = {});
+// broke off), and says why in *error when given. Never logs: addresses can hold credentials.
+unsigned long http_get(const Get& get, std::string* body, const std::wstring& file = {},
+                       std::string* error = nullptr);
 
 } // namespace server
 

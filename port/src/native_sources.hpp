@@ -43,7 +43,8 @@ public:
 
     std::vector<fm::Station> load_links(bool* loaded = nullptr) const;
     std::vector<std::pair<std::string, std::string>> links() const;
-    std::string add_link(const std::string& copied);
+    std::string add_link(const std::string& copied, const std::string& name = {});
+    std::string rename_link(const std::string& url, const std::string& name);
     std::string remove_link(const std::string& url);
     std::string retry_link(const std::string& url);
     std::string link_status(const std::string& url) const;

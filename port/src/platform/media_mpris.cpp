@@ -201,7 +201,7 @@ bool spawn_detached(const std::vector<std::string>& args, std::string& error)
     return true;
 }
 
-std::array<std::atomic<uint32_t>, 4> selected_pids{};
+std::array<std::atomic<uint32_t>, 5> selected_pids{};
 
 } // namespace
 
@@ -388,7 +388,7 @@ uint32_t MediaMpris::pid(const std::string& player)
 
 int media_player_kind(int target, const std::string& bus_name, const MediaTrack& track)
 {
-    if (target < 1 || target > 3) return 0;
+    if (target < 1 || target > 4) return 0;
     const std::string name = lower(bus_name);
     const bool spotify = contains_any(name, {"spotify", "spotifast"});
     const bool apple = contains_any(name, {"applemusic", "apple-music", "itunes", "cider"});
@@ -396,6 +396,8 @@ int media_player_kind(int target, const std::string& bus_name, const MediaTrack&
     if ((target == 1 && spotify) || (target == 2 && apple) || (target == 3 && tidal)) return 1;
     // Never identify one native player as another source merely because it exposes a browser-like name.
     if (spotify || apple || tidal) return 0;
+    // Media app (#113): any other player, app or browser tab (the three above have sources of their own).
+    if (target == 4) return 1;
     if (!contains_any(name, {"chromium", "chrome", "firefox", "brave", "opera", "vivaldi", "msedge", "electron"})) return 0;
     const std::string evidence = lower(track.url + "\n" + track.artwork + "\n" + track.id);
     if (target == 1 && contains_any(evidence, {"open.spotify.com", "spotify.com/", "spotify:track", "scdn.co"})) return 2;
@@ -440,15 +442,16 @@ bool media_app_installed(int target)
 
 std::string media_target_name(int target)
 {
-    return target == 1 ? "Spotify" : target == 2 ? "Apple Music" : target == 3 ? "TIDAL" : "media player";
+    return target == 1 ? "Spotify" : target == 2 ? "Apple Music" : target == 3 ? "TIDAL"
+         : target == 4 ? "Media app" : "media player";
 }
 void media_publish_selected_pid(int target, uint32_t pid)
 {
-    if (target >= 0 && target < 4) selected_pids[static_cast<size_t>(target)].store(pid, std::memory_order_release);
+    if (target >= 0 && target < 5) selected_pids[static_cast<size_t>(target)].store(pid, std::memory_order_release);
 }
 uint32_t media_selected_pid(int target)
 {
-    return target >= 0 && target < 4 ? selected_pids[static_cast<size_t>(target)].load(std::memory_order_acquire) : 0;
+    return target >= 0 && target < 5 ? selected_pids[static_cast<size_t>(target)].load(std::memory_order_acquire) : 0;
 }
 
 } // namespace fm::platform

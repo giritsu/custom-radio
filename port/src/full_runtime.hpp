@@ -1,5 +1,6 @@
 #pragma once
 struct NativeBlock;
+struct RadioSource;
 struct sr_output;
 struct sr_state;
 struct sr_info;
@@ -32,10 +33,27 @@ struct PlaybackInfo {
     float bar_x, bar_y, bar_w, bar_h, bar_text;
     uint32_t bar_color, lyrics_color;
     int32_t world_mode, world_share, car_share, place_share;
+    uint32_t place_music, wheel_cover, double_tap, club_lights, app_source, app_yours;
+    char place_keep[128];
     char station[256];
+    char active_station[256];
     char source[256];
     char lyric[1024];
     char custom_logo[128];
+    char custom_logo_base[128];
+    uint32_t extra_count;
+    uint32_t extra_hashes[90];
+    char extra_names[90][64];
+    char extra_logos[90][24];
+    uint32_t double_tap_hash;
+    uint32_t double_tap_index;
+    uint32_t show_custom;
+    uint32_t separate_stations;
+    uint64_t extra_objects[90];
+    uint32_t extra_world_modes[90];
+    int32_t extra_world_shares[90];
+    uint32_t extra_world_ready[90];
+    uint32_t active_station_index;
 };
 struct MenuHeader {
     uint32_t revision;
@@ -71,9 +89,11 @@ struct TrackRow {
 extern "C" {
 void* full_runtime_create(const char* data_dir, const sr_output* output,
                           const platform::AudioOps* audio, const NativeBlock* native,
-                          char* error, uint32_t error_size);
+                          char* error, uint32_t error_size, uint32_t wheel_room);
 void full_runtime_destroy(void*);
 void full_runtime_frame(void*, const sr_state*);
+void full_runtime_vehicle(void*, const RadioSource*);
+void full_runtime_set_controller(void*, void* controller);
 void full_runtime_pause(void*, bool paused);
 int32_t full_runtime_command(void*, uint32_t);
 int32_t full_runtime_info(void*, sr_info*);

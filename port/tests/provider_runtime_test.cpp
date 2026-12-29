@@ -181,6 +181,32 @@ exit 0
     CHECK(pcm.read(decoded.data() + 200, 330) == 330);
     CHECK(std::equal(samples.begin() + 300, samples.end(), decoded.begin() + 200));
     pcm.stop();
+
+    // Live streams (#112) decode through the same ffmpeg pipe with ready_stream().
+    {
+        fm::PcmProcess live;
+        CHECK(live.start(wave_path.string(), 0, false, false, true));
+        CHECK(until([&] { return live.ready_stream(48000 / 20); }));
+        std::vector<int16_t> first(100 * 2);   // 100 stereo frames = 200 int16 samples
+        CHECK(live.read(first.data(), 100) == 100);
+        CHECK(std::equal(samples.begin(), samples.begin() + 200, first.begin()));
+        live.stop();
+    }
+
+    // No-sound diagnostics (#147): ffmpeg's exit code and error text reach the log.
+    write_file(tools / "ffmpeg", "#!/bin/sh\necho 'boom: bad audio' >&2\nexit 3\n", true);
+    {
+        fm::yt_start(&log_line, config, {}, [](int, std::vector<fm::YtTrack>) {});
+        CHECK(until([] { return fm::yt_tools_ready(); }));
+        fm::PcmProcess bad;
+        CHECK(bad.start(wave_path.string(), 0, false));
+        CHECK(until([&] { return bad.ready(); }));
+        int16_t scratch[8] = {};
+        CHECK(bad.read(scratch, 8) == 0);
+        bad.stop();
+    }
+    CHECK(log_text.find("ffmpeg gave no sound (exit code 3): boom: bad audio") != std::string::npos);
+    fm::yt_stop();
 }
 
 void server_cache(const fs::path& root)
@@ -214,6 +240,15 @@ void server_cache(const fs::path& root)
     CHECK(until([&] { return cache.failed("test-empty"); }));
     CHECK(!cache.cached("test-empty", path));
     cache.stop();
+
+    // A failed HTTP request says why (#155): the curl error reaches the caller's log line.
+    fm::server::Get get;
+    get.url = "http://127.0.0.1:1/none";
+    get.receive_ms = 1000;
+    std::string error;
+    const unsigned long status = fm::server::http_get(get, nullptr, fm::platform::path_text(dir / "none.bin"), &error);
+    CHECK(status == 0);
+    CHECK(error.find("curl") != std::string::npos);
 }
 } // namespace
 

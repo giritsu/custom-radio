@@ -12,7 +12,7 @@ void NativePane::Library::load(Entries entries){
 // These two tabs are organized by where a control works, not by the INI
 // field order. The layout must stay stable even if a dependency is off.
 namespace {
-constexpr int appearance_tab=3,controls_tab=4;
+constexpr int appearance_tab=4,controls_tab=5;
 constexpr char wheel_section[]="Controller - Radio wheel";
 constexpr char keyboard_section[]="Keyboard shortcuts";
 constexpr char pad_section[]="Controller - Anytime";
@@ -160,6 +160,7 @@ void NativePane::open(const Actions& a){
 void NativePane::cancel(){
     files.cancel(); links.cancel();
     page=Page::root;focus_id.clear();return_id.clear();
+    pending_link.clear();link_target.clear();link_current.clear();
     ++edit_token;
     menu.spec=nullptr;
     menu.draft.clear();
@@ -212,6 +213,31 @@ void NativePane::refresh(){
             add(t,"Library","files.open","Local Files","Browse your songs, open the music folder or remove a song from your library.",NativeRow::action,0,1,true);
             add(t,"Library","links.open","YouTube Links","Add or remove YouTube and YouTube Music links, or retry a failed link.\n\n"+youtube_access,NativeRow::action,0,1,true);
         }
+        if(t==stations_tab){
+            add(t,"Stations","stations.folder","Open stations folder","Put a folder with songs and a logo.png in the stations folder, or edit station.ini files there. Changes count after a restart.",NativeRow::action,0,1,true);
+            if(menu.act.stations){
+                auto list=menu.act.stations();
+                const int total=int(list.size());
+                for(int i=0;i<total && i<512;++i){
+                    const auto& s=list[i];
+                    std::string label=s.name;
+                    if(s.is_group)label+=" (group)";
+                    else if(!s.group.empty())label=s.group+" / "+s.name;
+                    std::string help="Station folder: "+s.id+"\n\n";
+                    help+="Volume: "+(s.volume<0?"Custom's":std::to_string(s.volume)+"%")+"\n";
+                    help+="Shuffle: "+std::string(s.shuffle<0?"Custom's":s.shuffle?"On":"Off")+"\n";
+                    help+=s.on_wheel?"On the radio wheel":"Hidden from the radio wheel";
+                    help+="\nCustom Radio chance: "+(s.world_share<0?"Custom's":std::to_string(s.world_share)+"%");
+                    help+="\nWorld genre: "+std::string(s.world_genre.empty()?"Custom's":s.world_genre.c_str());
+                    help+="\n\nSelect to change this station.";
+                    add(t,"Your stations","@station."+std::to_string(i),label,help,NativeRow::action,0,1,true);
+                    std::string summary;
+                    if(s.volume>=0)summary="Vol "+std::to_string(s.volume)+"%";
+                    if(!s.on_wheel)summary+=(summary.empty()?"":" \xc2\xb7 ")+std::string("Hidden");
+                    rows.back().value=summary;
+                }
+            }
+        }
         for(const auto f:pages[t]){
             auto p=placement(*f);
             auto section=p?std::string(p->heading):short_tab(f->group);
@@ -245,6 +271,10 @@ void NativePane::refresh(){
                 paragraph(menu.binding_xbox()?"RT: Fast-forward\nLT: Rewind":"R2: Fast-forward\nL2: Rewind");
             }else if(enabled && key=="world_genre"){
                 paragraph("Applies the next time a station is chosen.");
+            }else if(enabled && value("separate_stations")=="1" &&
+                     (key=="local_music" || key=="youtube" || key=="spotify" || key=="apple_music" ||
+                      key=="tidal" || key=="media_app" || key=="plex" || key=="subsonic")){
+                paragraph("Multiple stations is on: changes to this source's station take effect the next time the game starts.");
             }else if(original_text){
                 paragraph("Custom station text is off. The wheel will keep its original text.");
             }else if(enabled && shortcut(*f) && !key.starts_with("key_scrub_")){
@@ -400,7 +430,22 @@ void NativePane::navigate(Page next,std::string focus){
     page=next;focus_id=std::move(focus);++edit_token;
 }
 void NativePane::back(){
-    if(page==Page::remove){files.cancel();links.cancel();navigate(Page::item,"item.remove");}
+    if(page==Page::station){
+        station_id.clear();
+        navigate(Page::root,"stations.folder");
+    }else if(page==Page::value && menu.spec && menu.spec->key=="@station_name"){
+        if(menu.visible())menu.go(4);
+        menu.spec=nullptr;menu.draft.clear();return_id.clear();
+        navigate(Page::station,"st.name");
+    }else if(page==Page::value && menu.spec &&
+             (menu.spec->key=="@link_name" || menu.spec->key=="@link_rename")){
+        const bool renaming=menu.spec->key=="@link_rename";
+        if(menu.visible())menu.go(4);
+        menu.spec=nullptr;menu.draft.clear();return_id.clear();
+        pending_link.clear();link_target.clear();link_current.clear();
+        navigate(renaming?Page::item:Page::library,renaming?"links.rename":"links.add");
+    }
+    else if(page==Page::remove){files.cancel();links.cancel();navigate(Page::item,"item.remove");}
     else if(page==Page::item){
         auto& lib=youtube?links:files;
         navigate(Page::library,"entry."+std::to_string(lib.index));
@@ -451,8 +496,170 @@ void NativePane::load_library(){
 }
 // Bound the number of live native widgets. Overflow is navigable in both directions.
 static constexpr int library_window=128;
+void NativePane::open_station(const std::string& id){
+    station_id=id;
+    navigate(Page::station,"st.back");
+}
+void NativePane::open_link_edit(bool rename){
+    auto& a=menu.act;
+    if(!youtube)return;
+    std::string copied,url,current;
+    if(rename){
+        if(links.items.empty())return;
+        const auto& item=links.items[links.index];
+        url=item.first;
+        current=item.second==url?std::string{}:item.second;
+    }else{
+        copied=a.paste?a.paste():std::string{};
+        url=menu::link_url(copied);
+        if(url.empty()){
+            menu.message="Copy a YouTube, YouTube Music or SoundCloud link first.";
+            return;
+        }
+    }
+    cancel();
+    link_field=*field("station_name");
+    link_field.key=rename?"@link_rename":"@link_name";
+    link_field.label=rename?"Rename link":"Link name";
+    link_field.group="YouTube links";
+    link_field.kind="text";
+    link_field.choices.clear();
+    link_field.def=current;
+    link_field.low=link_field.high=0;
+    link_field.restart=false;
+    link_field.tier=Tier::regular;
+    link_field.description.clear();
+    link_field.note.clear();
+    pending_link=copied;link_target=url;link_current=current;
+    return_id=rename?"links.rename":"links.add";
+    menu.start_edit(link_field,4);
+    if(rename){menu.draft=current;menu.original=current;}
+    menu.capture=false;
+    navigate(Page::value,"save");
+}
+void NativePane::station_event(const std::string& id,int value){
+    if(id=="st.back"){back();return;}
+    if(!menu.act.stations)return;
+    auto list=menu.act.stations();
+    const StationInfo* s=nullptr;
+    for(const auto& entry:list)if(entry.id==station_id){s=&entry;break;}
+    if(!s)return;
+    std::string key,val;
+    bool restart=false;
+    if(id=="st.name"){
+        if(const Field* base=field("station_name")){
+            station_field=*base;
+            station_field.key="@station_name";
+            station_field.label="Station name";
+            station_field.group="Stations";
+            station_field.kind="text";
+            station_field.choices.clear();
+            station_field.def=s->name;
+            station_field.low=station_field.high=0;
+            station_field.restart=false;
+            station_field.tier=Tier::regular;
+            cancel();
+            return_id="st.name";
+            menu.start_edit(station_field,4);
+            menu.capture=false;
+            navigate(Page::value,"save");
+        }
+        return;
+    }
+    if(id=="st.volume"){key="volume";val=value==0?"-1":std::to_string(value-1);}
+    else if(id=="st.shuffle"){key="shuffle";val=value==0?"-1":value==1?"0":"1";}
+    else if(id=="st.on_wheel"){key="on_wheel";val=value?"1":"0";restart=true;}
+    else if(id=="st.position"){key="position";val=std::to_string(value);restart=true;}
+    else if(id=="st.world_share"){key="world_share";val=value==0?"-1":std::to_string(value-1);}
+    else if(id=="st.world_genre"){
+        key="world_genre";
+        std::vector<std::string> opts{""};
+        if(const Field* gf=field("world_genre")){
+            std::istringstream ss(gf->choices);std::string token;
+            while(std::getline(ss,token,'|'))if(!token.empty())opts.push_back(token);
+        }
+        val=value>=0 && value<int(opts.size())?opts[value]:"";
+    }else if(id=="st.group"){
+        key="group";
+        std::vector<std::string> groups{""};
+        if(menu.act.station_groups)for(auto& g:menu.act.station_groups())if(!g.empty())groups.push_back(g);
+        val=value>=0 && value<int(groups.size())?groups[value]:"";
+        restart=true;
+    }else return;
+    if(!menu.act.station_set)return;
+    const auto err=menu.act.station_set(station_id,key,val);
+    if(!err.empty())menu.message=err;
+    else menu.message=restart?"Saved. Restart the game for this change to take effect.":"Saved.";
+}
 void NativePane::context_rows(){
     if(page==Page::value){draft_rows();return;}
+    if(page==Page::station){
+        if(!menu.act.stations){
+            action("Station","st.back","Return to stations","Stations are unavailable.",true);
+            return;
+        }
+        auto list=menu.act.stations();
+        const StationInfo* s=nullptr;
+        for(const auto& entry:list)if(entry.id==station_id){s=&entry;break;}
+        if(!s){
+            action("Station","st.back","Return to stations","This station folder is no longer there.",true);
+            return;
+        }
+        const std::string title=s->name;
+        action(title,"st.back","Return to stations","Go back to the stations list.");
+        action(title,"st.name","Name: "+s->name,"Change the name shown on the radio wheel.");
+        auto add_choice=[&](const std::string& id,const std::string& label,const std::string& help,
+                            int current,int max,const std::string& display){
+            add(current_tab,"Station",id,label,help,NativeRow::choice,current,max,true);
+            rows.back().value=display;
+        };
+        {
+            const int current=s->volume<0?0:s->volume+1;
+            const std::string display=s->volume<0?"Custom's volume":std::to_string(s->volume)+"%";
+            add_choice("st.volume","Volume","Inherit Custom's volume, or keep this station at its own level.",current,101,display);
+        }
+        {
+            const int current=s->shuffle<0?0:s->shuffle+1;
+            const std::string display=current==0?"Custom's shuffle":current==1?"Off":"On";
+            add_choice("st.shuffle","Shuffle","Play this station's songs in random order, or follow Custom's setting.",current,2,display);
+        }
+        add(current_tab,"Station","st.on_wheel","Show on the radio wheel",
+            "Off keeps the station and its music, but leaves it off the wheel next time the game starts.",NativeRow::toggle,s->on_wheel?1:0,1,true);
+        rows.back().value=s->on_wheel?"On":"Off";
+        add(current_tab,"Station","st.position","Position",
+            "Its place among your stations on the wheel. 1 = right after Custom; 0 = after the others, by number.",NativeRow::slider,s->position,999,true);
+        rows.back().minimum=0;rows.back().step=1;
+        rows.back().value=s->position>0?std::to_string(s->position):"After the others";
+        if(s->group.empty()){
+            {
+                std::vector<std::string> opts{""};
+                if(const Field* gf=field("world_genre")){
+                    std::istringstream ss(gf->choices);std::string token;
+                    while(std::getline(ss,token,'|'))if(!token.empty())opts.push_back(token);
+                }
+                int current=0;
+                for(size_t i=0;i<opts.size();++i)if(upper(opts[i])==upper(s->world_genre)){current=int(i);break;}
+                const std::string display=current==0?"Custom's genre filter":menu.display(*field("world_genre"),opts[size_t(current)]);
+                add_choice("st.world_genre","World radios","Which cars and places can play this station. Custom's uses the World radios tab.",current,int(opts.size())-1,display);
+            }
+            {
+                const int current=s->world_share<0?0:s->world_share+1;
+                const std::string display=s->world_share<0?"Custom's chance":std::to_string(s->world_share)+"%";
+                add_choice("st.world_share","Custom Radio chance","How often cars and places pick this station, or follow Custom's chance.",current,101,display);
+            }
+        }
+        if(!s->is_group){
+            std::vector<std::string> groups{""};
+            if(menu.act.station_groups)for(auto& g:menu.act.station_groups())if(!g.empty())groups.push_back(g);
+            int current=0;
+            for(size_t i=0;i<groups.size();++i)if(groups[i]==s->group){current=int(i);break;}
+            const std::string display=current==0?"None":groups[size_t(current)];
+            add_choice("st.group","Group","Put this station in a group, or keep it on its own. Applies next time the game starts.",current,int(groups.size())-1,display);
+        }else{
+            action(title,"st.group_info","Group folder: "+s->id,"A group is one station on the wheel. Select one of its members in the Stations list to change it.");
+        }
+        return;
+    }
     auto& lib=youtube?links:files;
     const std::string title=youtube?"YouTube links":"Local files";
     if(page==Page::library){
@@ -466,7 +673,7 @@ void NativePane::context_rows(){
         for(int i=start;i<std::min(total,start+library_window);++i){
             const auto& [key,name]=lib.items[i];
             action(title,"entry."+std::to_string(i),name.empty()?key:name,
-                std::to_string(i+1)+" / "+std::to_string(total)+"\n\n"+key+(youtube?"\n\nSelect to check the link or remove it.":"\n\nSelect to manage this song."));
+                std::to_string(i+1)+" / "+std::to_string(total)+"\n\n"+key+(youtube?"\n\nSelect to check, rename or remove it.":"\n\nSelect to manage this song."));
         }
         if(start+library_window<total)action(title,"next",youtube?"More links":"More songs","Show the next part of the list.");
         return;
@@ -485,6 +692,7 @@ void NativePane::context_rows(){
         action("Confirm removal","yes",youtube?"Remove link":"Move song",warning);
     }else{
         action(title,"list","Return to list",info);
+        if(youtube)action(title,"links.rename","Rename link","Set the name shown in this list. The link URL is kept as it is.",true);
         if(youtube)action(title,"links.retry","Retry link",info,status=="Failed");
         action(title,"item.remove",youtube?"Remove link...":"Remove song...",info);
     }
@@ -494,9 +702,12 @@ void NativePane::library_event(const std::string& id){
     auto& a=menu.act;
     if(id=="list" || id=="no"){back();return;}
     if(id=="files.folder" && a.folder)menu.message=a.folder();
-    if(id=="refresh" || id=="links.add"){
-        if(id=="links.add" && a.add)menu.message=a.add();
-        else menu.message="List refreshed.";
+    if(id=="links.add"){
+        open_link_edit(false);
+        return;
+    }
+    if(id=="refresh"){
+        menu.message="List refreshed.";
         load_library();
         navigate(Page::library,id);
     }
@@ -511,6 +722,10 @@ void NativePane::library_event(const std::string& id){
     }
     if(lib.items.empty())return;
     auto key=lib.items[lib.index].first;
+    if(id=="links.rename"){
+        open_link_edit(true);
+        return;
+    }
     if(id=="links.retry" && a.retry){menu.message=a.retry(key);status_due=0;}
     if(id=="item.remove"){
         if(!youtube && a.prepare_local_move)lib.move=a.prepare_local_move(key);
@@ -576,18 +791,41 @@ void NativePane::draft_rows(){
     const auto f=menu.spec;
     if(shortcut(*f)){binding_rows(*f);mark_input();return;}
     const std::string title=f->label;
-    if(f->key=="station_name" || f->key=="custom_logo"){
+    if(f->key=="station_name" || f->key=="custom_logo" || f->key=="@station_name" ||
+       f->key=="@link_name" || f->key=="@link_rename"){
         const bool is_logo = f->key=="custom_logo";
+        const bool is_link = f->key=="@link_name" || f->key=="@link_rename";
+        const bool adding_link = f->key=="@link_name";
         const auto& name=menu.draft;
-        const auto detail=is_logo
-            ? "Type an image filename inside mods/.pengvin/data/custom-radio/ (e.g. logo.png), or leave blank for the built-in icon.\n\nEnter: Save\nEsc: Cancel\nBackspace: Delete a character\n\nNew file: "+
-              (name.empty()?std::string("(built-in icon)"):name)+"\nCurrent: "+(menu.original.empty()?std::string("(built-in icon)"):menu.original)+"\nDefault: "+f->def
-            : "Type a new name, paste one, or pick characters with Character and Insert character.\n\nEnter: Save\nEsc: Cancel\nBackspace: Delete a character\n\nNew name: "+
-              (name.empty()?std::string("(empty)"):name)+"\nCurrent: "+menu.original+"\nDefault: "+f->def;
-        action(title,"save",
-               is_logo ? (name.empty()?"Save (built-in icon)":"Save: "+name)
-                       : (name.empty()?"Enter a name":"Save: "+name),
-               detail);
+        std::string detail;
+        std::string save_label;
+        if(is_link){
+            detail=adding_link
+                ? "Type a name for the new link, or leave it blank to use its YouTube title.\n\nEnter: Add link\nEsc: Cancel\nBackspace: Delete a character\n\nNew name: "+
+                  (name.empty()?std::string("(empty)"):name)+"\nLink: "+link_target
+                : "Type a new name for this link, or leave it blank to remove its custom name.\n\nEnter: Save\nEsc: Cancel\nBackspace: Delete a character\n\nNew name: "+
+                  (name.empty()?std::string("(none)"):name)+"\nCurrent: "+(link_current.empty()?std::string("(none)"):link_current)+"\nLink: "+link_target;
+            save_label=name.empty() ? (adding_link?"Add without a name":"Remove name") : "Save: "+name;
+        }else if(is_logo){
+            detail="Type an image filename inside mods/.pengvin/data/custom-radio/ (e.g. logo.png), or leave blank for the built-in icon.\n\nEnter: Save\nEsc: Cancel\nBackspace: Delete a character\n\nNew file: "+
+                (name.empty()?std::string("(built-in icon)"):name)+"\nCurrent: "+(menu.original.empty()?std::string("(built-in icon)"):menu.original)+"\nDefault: "+f->def;
+            save_label=name.empty()?"Save (built-in icon)":"Save: "+name;
+        }else{
+            detail="Type a new name, paste one, or pick characters with Character and Insert character.\n\nEnter: Save\nEsc: Cancel\nBackspace: Delete a character\n\nNew name: "+
+                (name.empty()?std::string("(empty)"):name)+"\nCurrent: "+menu.original+"\nDefault: "+f->def;
+            save_label=name.empty()?"Enter a name":"Save: "+name;
+        }
+        action(title,"save",save_label,detail);
+        if(f->key=="@station_name" || is_link){
+            add(current_tab,title,"picker","Character: "+picker_label(picker),detail,
+                NativeRow::choice,picker,backspace_key,true);
+            action(title,"append","Insert character",detail);
+            action(title,"paste","Paste name",detail);
+            action(title,"clear","Clear",detail);
+            action(title,"cancel","Cancel",detail);
+            mark_input();
+            return;
+        }
         // A controller can't type: pick characters one at a time, as the number fields do.
         add(current_tab,title,"picker","Character: "+picker_label(picker),detail,
             NativeRow::choice,picker,backspace_key,true);
@@ -657,6 +895,40 @@ void NativePane::draft_event(const std::string& id,int value){
     if(id=="fine"){menu.fine=fine=value!=0;}
     if(id=="more" || id=="less")menu.adjust_number(id=="more"?1:-1);
     if(id=="save" && !menu.capture){
+        if(f->key=="@station_name"){
+            std::string name=menu.draft;
+            const auto first=name.find_first_not_of(" \t"), last=name.find_last_not_of(" \t");
+            name=first==std::string::npos?std::string{}:name.substr(first,last-first+1);
+            if(name.empty()){menu.message="Enter a station name.";return;}
+            const auto err=menu.act.station_set?menu.act.station_set(station_id,"name",name):std::string("Stations unavailable.");
+            menu.message=err.empty()?"Saved.":err;
+            if(!err.empty())return;
+            if(menu.visible())menu.go(4);
+            menu.spec=nullptr;menu.draft.clear();return_id.clear();
+            navigate(Page::station,"st.name");
+            return;
+        }
+        if(f->key=="@link_name" || f->key=="@link_rename"){
+            const bool adding=f->key=="@link_name";
+            std::string name=menu.draft;
+            const auto first=name.find_first_not_of(" \t"), last=name.find_last_not_of(" \t");
+            name=first==std::string::npos?std::string{}:name.substr(first,last-first+1);
+            std::string message;
+            if(adding){
+                if(menu.act.add_link)message=menu.act.add_link(pending_link,name);
+                else if(menu.act.add)message=menu.act.add();
+                else message="Links unavailable.";
+            }else{
+                message=menu.act.rename_link?menu.act.rename_link(link_target,name):"Links unavailable.";
+            }
+            menu.message=message;
+            menu.spec=nullptr;menu.draft.clear();return_id.clear();
+            pending_link.clear();link_target.clear();link_current.clear();
+            load_library();
+            if(!adding && !links.items.empty())navigate(Page::item,"links.rename");
+            else navigate(Page::library,adding?"links.add":"refresh");
+            return;
+        }
         menu.save();
         if(!menu.editing()){
             const auto msg=menu.message;
@@ -700,7 +972,15 @@ bool NativePane::apply(unsigned ix,int value,uint32_t token){
     feedback=id; menu.message.clear();
 
     if(page==Page::value)draft_event(id,value);
+    else if(page==Page::station)station_event(id,value);
     else if(page!=Page::root)library_event(id);
+    else if(id=="stations.folder"){
+        menu.message=menu.act.stations_folder?menu.act.stations_folder():"Stations folder unavailable.";
+    }else if(id.rfind("@station.",0)==0 && menu.act.stations){
+        const int index=std::atoi(id.c_str()+9);
+        auto list=menu.act.stations();
+        if(index>=0 && index<int(list.size()))open_station(list[size_t(index)].id);
+    }
     else if(id=="files.open" || id=="links.open"){
         cancel();return_id=id;youtube=id=="links.open";
         load_library();navigate(Page::library,youtube?"links.add":"files.folder");

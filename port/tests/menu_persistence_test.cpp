@@ -42,7 +42,7 @@ const fm::native::SnapshotRow* row(const fm::native::MenuSnapshot& snapshot, con
 }
 unsigned row_index(const fm::native::MenuSnapshot& snapshot, const std::string& id)
 {
-    for (unsigned i = 0; i < snapshot.rows.size(); ++i) if (snapshot.rows[i].id == id) return i;
+    for (const auto& item : snapshot.rows) if (item.id == id) return static_cast<unsigned>(item.pane_index);
     return ~0u;
 }
 } // namespace
@@ -209,14 +209,37 @@ int main()
     snapshot = host.snapshot(tick);
     auto add = row(snapshot, "links.add");
     CHECK(add && host.apply(tick, row_index(snapshot, "links.add"), 1, add->token));
+    snapshot = host.snapshot(tick);
+    CHECK(row(snapshot, "save") != nullptr);   // the add flow first asks for an optional name
+    CHECK(host.text(tick, "Mix"));
+    snapshot = host.snapshot(tick);
+    save = row(snapshot, "save");
+    CHECK(save && host.apply(tick, row_index(snapshot, "save"), 1, save->token));
     CHECK(link_changes == 1);
     CHECK(host.sources().links().size() == 1);
+    CHECK(host.sources().links().front().second == "Mix");
     paste = "https://www.youtube.com/watch?v=abc-_123xyz";
     tick = host.begin_tick(1401);
     snapshot = host.snapshot(tick);
     add = row(snapshot, "links.add");
     CHECK(add && host.apply(tick, row_index(snapshot, "links.add"), 1, add->token));
+    snapshot = host.snapshot(tick);
+    save = row(snapshot, "save");   // empty name: add the link without one
+    CHECK(save && host.apply(tick, row_index(snapshot, "save"), 1, save->token));
     CHECK(host.sources().links().size() == 2 && link_changes == 2);
+    // Rename the first link from its item page.
+    snapshot = host.snapshot(tick);
+    auto entry = row(snapshot, "entry.0");
+    CHECK(entry && host.apply(tick, row_index(snapshot, "entry.0"), 1, entry->token));
+    snapshot = host.snapshot(tick);
+    auto rename = row(snapshot, "links.rename");
+    CHECK(rename && host.apply(tick, row_index(snapshot, "links.rename"), 1, rename->token));
+    CHECK(host.text(tick, "Mix Renamed"));
+    snapshot = host.snapshot(tick);
+    save = row(snapshot, "save");
+    CHECK(save && host.apply(tick, row_index(snapshot, "save"), 1, save->token));
+    CHECK(link_changes == 3);
+    CHECK(host.sources().links().front().second == "Mix Renamed");
     const auto removed = host.sources().remove_link("https://music.youtube.com/playlist?list=PL_abc-123");
     CHECK(removed.find("Link removed") != std::string::npos);
     CHECK(host.sources().links().size() == 1);

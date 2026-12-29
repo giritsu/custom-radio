@@ -29,10 +29,11 @@ const KIND_SLIDER: u32 = 1;
 const KIND_ACTION: u32 = 2;
 const KIND_CHOICE: u32 = 3;
 
-const QUEUE_TAB: i32 = 6;
-const TABS: [&str; 7] = [
+const QUEUE_TAB: i32 = 7;
+const TABS: [&str; 8] = [
     "Playback",
     "Sources",
+    "Stations",
     "World",
     "Appearance",
     "Controls",
@@ -128,7 +129,7 @@ struct HitMap {
     play_btn: HitRect,
     next_btn: HitRect,
     seek_bar: HitRect,
-    tabs: [HitRect; 7],
+    tabs: [HitRect; 8],
     rows: Vec<RowHit>,
     queue_search: HitRect,
     queue_clear: HitRect,
@@ -287,7 +288,7 @@ static HITMAP: Mutex<HitMap> = Mutex::new(HitMap {
     play_btn: HitRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
     next_btn: HitRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
     seek_bar: HitRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
-    tabs: [HitRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }; 7],
+    tabs: [HitRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }; 8],
     rows: Vec::new(),
     queue_search: HitRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
     queue_clear: HitRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
@@ -672,7 +673,7 @@ pub fn pre_input(
         } else if tab_backward {
             ui.queue_open = false;
             ui.queue_typing = false;
-            backend::menu_tab(runtime, 5);
+            backend::menu_tab(runtime, 6);
         } else if ui.queue_typing {
             if edge_key(&ui, VK_ESCAPE) || edge_pad(&ui, XI_B) {
                 ui.queue_typing = false;
@@ -2183,7 +2184,7 @@ fn paint_queue<F: Fn(HitRect) -> bool>(
 
     if view.filtered_tracks.is_empty() {
         let msg = if view.tracks_header.flags & TRACKS_MEDIA_APP != 0 {
-            "Streaming app active (Spotify / Apple Music / TIDAL)"
+            "Streaming app active (Spotify / Apple Music / TIDAL / Media app)"
         } else if view.tracks_header.flags & TRACKS_STREAM != 0 {
             "Live radio stream active"
         } else if view.tracks_header.flags & TRACKS_LOADING != 0 {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Use the title's localized text object contract, as in NativeMetadata.h. Only
-// our private key is redirected; WKTT and every other label keep their objects.
+// our private station hashes are redirected; WKTT and every other label keep theirs.
 use crate::{
     SERVICES, Services,
     title::{HOOK_GATE, STATION_KEY, WKTT_KEY},
@@ -9,15 +9,15 @@ use pengvin_mod::hooks::{Hooks, Regs};
 use std::{
     cell::RefCell,
     sync::{
-        Mutex,
-        atomic::{AtomicUsize, Ordering},
+        Mutex, RwLock,
+        atomic::AtomicUsize,
     },
 };
 const LOOKUP: usize = 0x4ffe10;
 const SIGNATURE: &[u8] = &[
     0x56, 0x48, 0x83, 0xec, 0x20, 0x89, 0xc8, 0xf7, 0xd0, 0xa9, 0xff, 0xff, 0x3f, 0,
 ];
-thread_local! { static REQUESTS: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) }; }
+thread_local! { static REQUESTS: RefCell<Vec<Option<String>>> = const { RefCell::new(Vec::new()) }; }
 #[repr(C)]
 struct Text {
     vtable: usize,
@@ -77,7 +77,8 @@ impl LabelStore {
         ptr
     }
 }
-static ACTIVE_LABEL: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_LABEL: AtomicUsize = AtomicUsize::new(0); // last label (quick path for Custom)
+static NAMES: RwLock<Vec<(u32, String)>> = RwLock::new(Vec::new());
 static STORE: Mutex<LabelStore> = Mutex::new(LabelStore {
     name: String::new(),
     vtable: 0,
@@ -87,6 +88,7 @@ static STORE: Mutex<LabelStore> = Mutex::new(LabelStore {
 });
 const DEFAULT_NAME: &str = "Custom Radio";
 const MAX_NAME_BYTES: usize = 96;
+const MAX_STATIONS: usize = 90;
 
 pub fn sanitize_name(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -106,19 +108,62 @@ pub fn sanitize_name(raw: &str) -> String {
     }
 }
 
+/// Custom's name (single-station shorthand).
 pub fn set_name(raw: &str) {
+    set_station_name(STATION_KEY, raw);
+}
+
+/// Updates the wheel label of one of our stations (Custom or a separate wheel station).
+pub fn set_station_name(hash: u32, raw: &str) {
+    // Hot path: playbacks without a name change call this for every wheel station each tick.
+    let clean = raw.trim();
+    if let Ok(names) = NAMES.read() {
+        if let Some((_, existing)) = names.iter().find(|(key, _)| *key == hash) {
+            if !clean.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')) && existing == clean {
+                return;
+            }
+        }
+    }
     let next = sanitize_name(raw);
-    let Ok(mut store) = STORE.lock() else { return };
-    if store.name == next {
+    let Ok(mut names) = NAMES.write() else { return };
+    if let Some(entry) = names.iter_mut().find(|(key, _)| *key == hash) {
+        if entry.1 != next {
+            entry.1 = next.clone();
+        } else {
+            return;
+        }
+    } else if names.len() < MAX_STATIONS {
+        names.push((hash, next.clone()));
+    } else {
         return;
     }
-    store.name = next.clone();
-    if store.initialized {
-        let vtable = store.vtable;
-        let is_utf16 = store.is_utf16;
-        let ptr = store.entry_ptr(vtable, is_utf16, &next);
-        ACTIVE_LABEL.store(ptr, Ordering::Release);
+    if hash == STATION_KEY {
+        let Ok(mut store) = STORE.lock() else { return };
+        store.name = next.clone();
+        if store.initialized {
+            let vtable = store.vtable;
+            let is_utf16 = store.is_utf16;
+            let ptr = store.entry_ptr(vtable, is_utf16, &next);
+            ACTIVE_LABEL.store(ptr, std::sync::atomic::Ordering::Release);
+        }
     }
+}
+
+fn lookup_name(hash: u32) -> Option<String> {
+    if let Ok(names) = NAMES.read() {
+        if let Some((_, name)) = names.iter().find(|(key, _)| *key == hash) {
+            return Some(name.clone());
+        }
+    }
+    if hash == STATION_KEY {
+        if let Ok(store) = STORE.try_lock() {
+            if !store.name.is_empty() {
+                return Some(store.name.clone());
+            }
+        }
+        return Some(DEFAULT_NAME.to_string());
+    }
+    None
 }
 
 pub fn validate(s: &Services) -> bool {
@@ -138,51 +183,47 @@ pub fn stage(s: &Services, hooks: &Hooks) -> bool {
 }
 unsafe extern "C" fn before(_user: usize, regs: *mut Regs) {
     let Some(_life) = crate::services::hook_guard() else {
-        REQUESTS.with(|requests| requests.borrow_mut().push(false));
+        REQUESTS.with(|requests| requests.borrow_mut().push(None));
         return;
     };
     let regs = unsafe { &mut *regs };
     let hash = regs.rdx as u32;
-    let ours = hash == STATION_KEY;
-    REQUESTS.with(|requests| requests.borrow_mut().push(ours));
+    let name = lookup_name(hash);
+    let ours = name.is_some();
+    REQUESTS.with(|requests| requests.borrow_mut().push(name));
     if ours {
         regs.rdx = WKTT_KEY as u64;
     }
 }
 unsafe extern "C" fn after(_user: usize, regs: *mut Regs) {
-    let ours = REQUESTS.with(|requests| requests.borrow_mut().pop().unwrap_or(false));
-    if !ours {
+    let Some(name) = REQUESTS.with(|requests| requests.borrow_mut().pop()).flatten() else {
         return;
-    }
+    };
     let Some(_life) = crate::services::hook_guard() else {
         return;
     };
     let regs = unsafe { &mut *regs };
-    let cached = ACTIVE_LABEL.load(Ordering::Acquire);
-    if cached != 0 {
-        regs.rax = cached as u64;
-        return;
-    }
-    let Some(s) = SERVICES::get() else {
+    let Ok(mut store) = STORE.try_lock() else {
         return;
     };
-    if let Some(ptr) = init_label(s, regs.rax as usize) {
-        regs.rax = ptr as u64;
+    if !store.initialized {
+        let Some(s) = SERVICES::get() else {
+            return;
+        };
+        let Some((vtable, is_utf16)) = inspect_label_contract(s, regs.rax as usize) else {
+            return;
+        };
+        store.vtable = vtable;
+        store.is_utf16 = is_utf16;
+        store.initialized = true;
     }
-}
-fn init_label(s: &Services, object: usize) -> Option<usize> {
-    let (vtable, is_utf16) = inspect_label_contract(s, object)?;
-    let mut store = STORE.try_lock().ok()?;
-    if store.name.is_empty() {
-        store.name = DEFAULT_NAME.to_string();
-    }
-    store.vtable = vtable;
-    store.is_utf16 = is_utf16;
-    store.initialized = true;
-    let name = store.name.clone();
+    let vtable = store.vtable;
+    let is_utf16 = store.is_utf16;
     let ptr = store.entry_ptr(vtable, is_utf16, &name);
-    ACTIVE_LABEL.store(ptr, Ordering::Release);
-    Some(ptr)
+    if name == DEFAULT_NAME || name == store.name {
+        ACTIVE_LABEL.store(ptr, std::sync::atomic::Ordering::Release);
+    }
+    regs.rax = ptr as u64;
 }
 fn inspect_label_contract(s: &Services, object: usize) -> Option<(usize, bool)> {
     let vtable = s.ptr(object)?;
@@ -287,6 +328,16 @@ mod tests {
         assert_eq!(store.pool.len(), 2);
     }
     #[test]
+    fn separate_station_names_are_found_by_hash() {
+        set_station_name(0xAABB_CCDD, "  Spotify  ");
+        assert_eq!(lookup_name(0xAABB_CCDD).as_deref(), Some("Spotify"));
+        assert!(lookup_name(0xAABB_CCDE).is_none());
+        // Custom keeps its name across another station's update.
+        set_name("Custom Radio");
+        assert_eq!(lookup_name(STATION_KEY).as_deref(), Some("Custom Radio"));
+    }
+
+    #[test]
     fn stock_labels_are_never_rewritten_and_nested_requests_keep_their_identity() {
         let mut registers = Regs::default();
         registers.rdx = WKTT_KEY as u64;
@@ -299,7 +350,12 @@ mod tests {
             before(0, &mut registers);
         }
         assert_eq!(registers.rdx, WKTT_KEY as u64);
-        REQUESTS.with(|requests| assert_eq!(*requests.borrow(), vec![false, true]));
+        REQUESTS.with(|requests| {
+            let requests = requests.borrow();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[0].is_none());
+            assert_eq!(requests[1].as_deref(), Some(DEFAULT_NAME));
+        });
         REQUESTS.with(|requests| {
             requests.borrow_mut().pop();
         });

@@ -15,20 +15,21 @@ public:
         const auto previous = active_.load();
         if (target(previous) == next) return previous;
         const auto policy = next == 1 ? pending_.load() : next == 2 ? apple_.load() : next == 3 ? tidal_.load() : 0u;
-        const auto word = ((previous & ~31u) + 32u) | (policy << 2) | static_cast<unsigned>(next);
+        // 3 bits target (0..4), 2 bits player policy, 1 bit launch, then a sequence counter.
+        const auto word = ((previous & ~63u) + 64u) | (policy << 3) | static_cast<unsigned>(next);
         active_ = word;
         return word;
     }
     uint32_t current() const { return active_.load(); }
     void receive(uint32_t word) { active_ = word; } // helper-side mirror
-    static int target(uint32_t word) { return word & 3u; }
-    static bool launch(uint32_t word) { return (word & 16u) != 0; }
+    static int target(uint32_t word) { return static_cast<int>(word & 7u); }
+    static bool launch(uint32_t word) { return (word & 32u) != 0; }
     static bool should_launch(uint32_t word,bool audible,bool launched) {
         return audible && target(word)!=0 && launch(word) && !launched && player(word)!="browser";
     }
     static std::string_view player(uint32_t word) {
         constexpr std::string_view names[]={"auto","app","browser","window"};
-        return names[(word>>2)&3u];
+        return names[(word>>3)&3u];
     }
 private:
     static unsigned encode(std::string_view p, bool open) {

@@ -26,7 +26,12 @@ struct Station {
     std::wstring name;   // shown in the log
     std::string  url;    // empty = local music station
     bool youtube = false;   // url is a YouTube / YouTube Music link (songs come from set_tracks)
-    int  media = 0;         // 1 = Spotify, 2 = Apple Music, 3 = TIDAL: an app / web player steered through Windows' media controls
+    bool live_ffmpeg = false; // an internet radio stream from streams.txt, decoded live by ffmpeg (#95/#112)
+    int  media = 0;         // 1 = Spotify, 2 = Apple Music, 3 = TIDAL, 4 = Media app: an app steered through MPRIS
+    bool local_station = false;         // a station folder with its own local songs
+    std::vector<std::wstring> local_files;
+    int volume = -1;                    // -1 = inherit the global volume
+    int shuffle = -1;                   // -1 = inherit the global shuffle
 };
 
 struct NowPlaying {
@@ -80,6 +85,16 @@ public:
     void set_gain(float g) { gain_ = g; }
     // true: the music goes to the game's sound engine (game_audio.cpp) and this engine's own output is silent.
     void set_game_feed(bool on) { game_feed_ = on; }   // extra 0..1 factor (e.g. distance to the car), smoothed
+    // An ad/news break holds the player at the end of the current song (and pauses Spotify) while
+    // the game plays its own advert or news bulletin (#106). Cleared when the break is over.
+    void set_ad_hold(bool on) { ad_hold_.store(on, std::memory_order_relaxed); }
+    // Real parked Spotify speaker (#124): play the captured Spotify ring through the local spatial
+    // output while the car is parked. The game's own readers of the ring are muted by game_audio.
+    void set_parked_speaker(bool on) { parked_speaker_.store(on, std::memory_order_relaxed); }
+    // Spotify speech/call/cutscene ducking factor (1 = normal, 0 = silent), applied only to Spotify.
+    void set_spotify_dialogue_gain(float gain) {
+        spotify_dialogue_.store(std::clamp(gain, 0.0f, 1.0f), std::memory_order_relaxed);
+    }
     // Where the sound comes from, for playback heard from outside (see spatial_dsp.hpp); smoothed.
     void set_spatial(const SpatialParams& p) { std::lock_guard<std::mutex> lk(spatial_mx_); spatial_ = p; }
     void seek_by(int ms);             // scrub the current song (local files); negative = back
@@ -119,14 +134,19 @@ public:
     }
 
     int          volume() const { return volume_.load(); }
+    // Per-station settings (separate stations): -1 inherits the global value.
+    void set_station_settings(int station, int volume, int shuffle);
     int          station_index() const { return station_.load(); }
     bool         media_source(int i) const { return is_spotify(i); }   // Spotify, Apple Music or TIDAL
     size_t       station_count() const { return (size_t)count(); }
     // Adds a music source while running (any thread; e.g. a YouTube link added in game). Returns its
     // index, or -1 when the list is full (kMaxStations).
     int          add_station(Station s);
-    static constexpr int kMaxLibraryStations=64, kMaxStations=kMaxLibraryStations+3; // Spotify, Apple Music and TIDAL each have a slot
+    static constexpr int kMaxLibraryStations=156, kMaxStations=kMaxLibraryStations+4; // Spotify, Apple Music, TIDAL and Media app each have a slot
     std::wstring station_name(int i) const;
+    // Rename an existing source (youtube.txt names): safe while the worker runs.
+    bool         set_station_name(int i, std::wstring name);
+    std::string  station_url(int i) const { return (i >= 0 && i < count()) ? stations_[i].url : std::string(); }
     // Takes a source off Custom (or puts it back), e.g. a link removed from youtube.txt while the game
     // runs. Its place stays (indices don't move); switching sources skips it. Taking off the source that
     // plays moves to the next one.
@@ -164,6 +184,7 @@ private:
     std::vector<Station> stations_;
     std::atomic<int> nst_{0};
     std::mutex add_mu_;
+    mutable std::mutex name_mu_;
     int count() const { return nst_.load(std::memory_order_acquire); }
     std::vector<std::wstring> files_;        // worker thread only (after start)
     mutable std::mutex files_mu_;
@@ -174,6 +195,8 @@ private:
     using Playlist = std::shared_ptr<const std::vector<YtTrack>>;
     std::vector<Playlist> yt_;   // immutable per-station snapshots; null = loading, empty = failed
     std::atomic<bool> shuffle_{true};
+    std::array<std::atomic<int>, kMaxStations> station_volume_{};
+    std::array<std::atomic<int>, kMaxStations> station_shuffle_{};
     std::atomic<int> crossfade_ms_{0};
     std::atomic<int> eq_preset_{0};
     std::atomic<int> cur_track_index_{-1};
@@ -193,6 +216,9 @@ private:
     std::atomic<int>  volume_{90};
     std::atomic<float> gain_{1.0f};
     std::atomic<bool> game_feed_{false};
+    std::atomic<bool> ad_hold_{false};
+    std::atomic<bool> parked_speaker_{false};
+    std::atomic<float> spotify_dialogue_{1.0f};
     mutable std::mutex spatial_mx_;
     SpatialParams spatial_{};
     SpatialParams spatial() const { std::lock_guard<std::mutex> lk(spatial_mx_); return spatial_; }
@@ -210,6 +236,24 @@ private:
     double resume_pos_ = 0;
     int cur_station_ = -1;
     std::wstring cur_song_;
+    const std::vector<std::wstring>& local_list(int station) const
+    {
+        if (station >= 0 && station < count() && stations_[station].local_station)
+            return stations_[station].local_files;
+        return files_;
+    }
+    int shuffle_for(int station) const
+    {
+        if (station >= 0 && station < count() && station_shuffle_[station].load(std::memory_order_relaxed) >= 0)
+            return station_shuffle_[station].load(std::memory_order_relaxed);
+        return shuffle_.load(std::memory_order_relaxed) ? 1 : 0;
+    }
+    int volume_for(int station) const
+    {
+        if (station >= 0 && station < count() && station_volume_[station].load(std::memory_order_relaxed) >= 0)
+            return station_volume_[station].load(std::memory_order_relaxed);
+        return volume_.load(std::memory_order_relaxed);
+    }
     bool is_stream(int i) const { return i >= 0 && i < count() && !stations_[i].url.empty() && !stations_[i].youtube; }
     bool is_spotify(int i) const { return i >= 0 && i < count() && stations_[i].media != 0; }
 };

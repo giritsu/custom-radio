@@ -48,11 +48,13 @@ private:
         void load(Entries entries);
     } files,links;
     std::vector<NativeRow> rows;
-    std::array<std::vector<const Field*>,6> pages;
-    enum class Page { root, library, item, remove, value };
+    std::array<std::vector<const Field*>,7> pages;
+    enum class Page { root, library, item, remove, value, station };
     Page page=Page::root;
     bool youtube=false;
-    std::string return_id,focus_id;
+    std::string return_id,focus_id,station_id;
+    std::string pending_link,link_target,link_current;
+    Field station_field,link_field;
     unsigned roots=0;
     void navigate(Page,std::string focus={});
     void back();
@@ -60,6 +62,9 @@ private:
     void context_rows();
     void load_library();
     void library_event(const std::string&);
+    void station_event(const std::string&, int);
+    void open_station(const std::string&);
+    void open_link_edit(bool rename);
     void draft_rows();
     void binding_rows(const Field&);
     void mark_input();

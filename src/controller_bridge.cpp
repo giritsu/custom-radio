@@ -22,11 +22,13 @@ extern "C" uint64_t spotify_radio_now()
 }
 extern "C" void* radio_adapter_create(
     const char* data, const sr_output* output, const fm::platform::AudioOps* audio,
-    const NativeBlock* native, char* error, uint32_t error_size)
+    const NativeBlock* native, char* error, uint32_t error_size, uint32_t wheel_room)
 {
     auto* adapter = new(std::nothrow) Adapter{};
     if (!adapter) return nullptr;
-    adapter->runtime = fm::native::full_runtime_create(data, output, audio, native, error, error_size);
+    adapter->runtime = fm::native::full_runtime_create(data, output, audio, native, error, error_size,
+                                                      wheel_room);
+    if (adapter->runtime) fm::native::full_runtime_set_controller(adapter->runtime, adapter->controller);
     if (!adapter->runtime) {
         radio_controller_destroy(adapter->controller);
         delete adapter;
@@ -42,6 +44,11 @@ extern "C" void radio_adapter_tick(void* pointer, const NativeBlock* native, Rad
         return;
     }
     radio_controller_tick(adapter->controller, native, source, nullptr);
+}
+extern "C" void radio_adapter_vehicle(void* pointer, const RadioSource* source)
+{
+    auto* adapter = static_cast<Adapter*>(pointer);
+    if (adapter && source) fm::native::full_runtime_vehicle(adapter->runtime, source);
 }
 extern "C" int radio_adapter_publish(void* pointer, const sr_state* state)
 {
@@ -87,6 +94,17 @@ extern "C" uint64_t radio_adapter_settings(void* pointer)
 {
     auto* adapter = static_cast<Adapter*>(pointer);
     return adapter ? radio_controller_settings(adapter->controller) : 0;
+}
+extern "C" size_t radio_adapter_station_count(void* pointer)
+{
+    auto* adapter = static_cast<Adapter*>(pointer);
+    return adapter ? radio_controller_station_count(adapter->controller) : 0;
+}
+extern "C" void radio_adapter_station_entry(void* pointer, size_t index, uint32_t* hash,
+                                            uint64_t* station, uint64_t* settings)
+{
+    auto* adapter = static_cast<Adapter*>(pointer);
+    if (adapter) radio_controller_station_entry(adapter->controller, index, hash, station, settings);
 }
 extern "C" void radio_adapter_pause(void* pointer, int paused)
 {

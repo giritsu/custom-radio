@@ -320,29 +320,52 @@ Args ytdlp_args(const Args& extra = {})
 }
 
 // ---- downloads and canonical Linux tools -----------------------------------------------------------
+// Downloads url to file: through the environment's proxy settings first, then straight if that failed at
+// the connection level (#155: a download that failed at once, with nothing in the log). Every failed way
+// says why (HTTP status, curl error text).
 bool download(const std::wstring& url, const std::wstring& file)
 {
     const fs::path target = platform::path(file), temporary = platform::path(file + L".download");
-    server::Get get;
-    get.url = platform::narrow(url);
-    get.agent = L"GTA6CustomRadio/1.2";
-    get.receive_ms = 60000;
-    get.follow_redirects = true;
-    get.quit = &g_quit;
-    const unsigned long status = server::http_get(get, nullptr, platform::path_text(temporary));
-    if (status != 200) {
-        L("youtube: download failed (HTTP %lu)", status);
+    const char* const proxy_vars[] = {"http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"};
+    bool proxy_set = false;
+    for (const char* name : proxy_vars)
+        if (const char* value = std::getenv(name); value && *value) proxy_set = true;
+    for (int pass = 0; pass < (proxy_set ? 2 : 1); ++pass) {
+        server::Get get;
+        get.url = platform::narrow(url);
+        get.agent = L"GTA6CustomRadio/2.1.0";
+        get.receive_ms = 60000;
+        get.follow_redirects = true;
+        get.quit = &g_quit;
+        get.no_proxy = pass > 0;
+        std::string why;
+        const unsigned long status = server::http_get(get, nullptr, platform::path_text(temporary), &why);
+        if (status == 200) {
+            std::error_code ec;
+            fs::rename(temporary, target, ec);
+            if (ec) {
+                L("youtube: download failed: couldn't save the file (%s)", ec.message().c_str());
+                std::error_code ignored;
+                fs::remove(temporary, ignored);
+                return false;
+            }
+            return true;
+        }
         std::error_code ec;
         fs::remove(temporary, ec);
+        if (status != 0) {
+            L("youtube: download failed (HTTP %lu)", status);
+            return false;   // the internet answered: another way won't help
+        }
+        if (why.empty()) why = "no answer";
+        if (pass == 0 && proxy_set) {
+            L("youtube: download failed with the proxy settings (%s); trying again without a proxy", why.c_str());
+            continue;
+        }
+        L("youtube: download failed: %s", why.c_str());
         return false;
     }
-    std::error_code ec;
-    fs::rename(temporary, target, ec);
-    if (ec) {
-        fs::remove(temporary, ec);
-        return false;
-    }
-    return true;
+    return false;
 }
 
 std::string lower(std::string s)
@@ -1073,13 +1096,95 @@ void yt_prefetch(const std::vector<std::string>& ids)
 struct PcmState {
     pid_t ffmpeg = -1, ytdlp = -1;
     pid_t ffmpeg_group = -1, ytdlp_group = -1;
-    int fd = -1;
+    int fd = -1, err_fd = -1;      // output and ffmpeg stderr pipes
     bool ytdlp_host = false;
+    bool told = false;             // already reported why there is no sound
+    bool ffmpeg_reaped = false;
+    int ffmpeg_status = 0;
+    uint64_t frames_read = 0;
     std::atomic<bool> stop{false};
+    std::mutex err_mu;
+    std::string errors;            // recent ffmpeg / yt-dlp error text, bounded
     std::thread feeder;
 };
 
-void feed_audio(int output, int errors, int sink, std::atomic<bool>* stop)
+void append_error_text(std::string& dst, const char* data, size_t size)
+{
+    constexpr size_t kMax = 2048;
+    for (size_t i = 0; i < size && dst.size() < kMax; ++i) {
+        const char ch = data[i];
+        if (ch == '\r' || ch == '\n' || ch == '\t') {
+            if (!dst.empty() && dst.back() != ' ') dst.push_back(' ');
+        } else {
+            dst.push_back(ch);
+        }
+    }
+}
+
+void drain_ffmpeg_errors(PcmState* state)
+{
+    if (!state || state->err_fd < 0) return;
+    char buffer[2048];
+    for (;;) {
+        const ssize_t got = ::read(state->err_fd, buffer, sizeof buffer);
+        if (got > 0) {
+            std::lock_guard<std::mutex> lock(state->err_mu);
+            append_error_text(state->errors, buffer, static_cast<size_t>(got));
+            continue;
+        }
+        if (got < 0 && errno == EINTR) continue;
+        break;
+    }
+}
+
+std::string take_error_text(PcmState* state)
+{
+    std::lock_guard<std::mutex> lock(state->err_mu);
+    std::string out = std::move(state->errors);
+    state->errors.clear();
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+bool reap_ffmpeg(PcmState* state)
+{
+    if (!state) return false;
+    if (state->ffmpeg_reaped) return true;
+    if (state->ffmpeg <= 0) return false;
+    int status = 0;
+    if (!reap(state->ffmpeg, &status)) return false;
+    state->ffmpeg_group = -1;
+    state->ffmpeg_reaped = true;
+    state->ffmpeg_status = status;
+    return true;
+}
+
+// A song gave no sound at all: say ffmpeg's exit code and its error messages (the first few times).
+void tell_no_sound(PcmState* state)
+{
+    if (!state || state->told) return;
+    state->told = true;
+    drain_ffmpeg_errors(state);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+    do {
+        if (reap_ffmpeg(state)) break;
+        if (state->ffmpeg <= 0) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    } while (std::chrono::steady_clock::now() < deadline);
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) >= 5) return;
+    const std::string text = take_error_text(state);
+    if (state->ffmpeg_reaped) {
+        const int status = state->ffmpeg_status;
+        const int code = WIFEXITED(status) ? WEXITSTATUS(status)
+                       : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1;
+        L("youtube: ffmpeg gave no sound (exit code %d)%s%s", code, text.empty() ? "" : ": ", text.c_str());
+    } else {
+        L("youtube: ffmpeg gave no sound%s%s", text.empty() ? "" : ": ", text.c_str());
+    }
+}
+
+void feed_audio(int output, int errors, int sink, std::atomic<bool>* stop, PcmState* state)
 {
     sigset_t block;
     sigemptyset(&block);
@@ -1113,6 +1218,9 @@ void feed_audio(int output, int errors, int sink, std::atomic<bool>* stop)
                             break;
                         }
                         if (!out_open) break;
+                    } else if (state) {
+                        std::lock_guard<std::mutex> lock(state->err_mu);
+                        append_error_text(state->errors, buffer, static_cast<size_t>(got));
                     }
                     continue;
                 }
@@ -1127,7 +1235,7 @@ void feed_audio(int output, int errors, int sink, std::atomic<bool>* stop)
     if (sink >= 0) close(sink);
 }
 
-bool PcmProcess::start(const std::string& input, double start_seconds, bool is_page, bool background)
+bool PcmProcess::start(const std::string& input, double start_seconds, bool is_page, bool background, bool live)
 {
     stop();
     std::string ffmpeg_bin = get_ffmpeg_path();
@@ -1135,11 +1243,20 @@ bool PcmProcess::start(const std::string& input, double start_seconds, bool is_p
         ffmpeg_bin = on_path("ffmpeg");
         if (!ffmpeg_bin.empty()) set_ffmpeg_path(ffmpeg_bin);
     }
-    if (ffmpeg_bin.empty()) return false;
-    int output[2], input_pipe[2] = {-1, -1};
+    if (ffmpeg_bin.empty()) {
+        static std::atomic<int> told{0};
+        if (told++ < 3) L("youtube: ffmpeg is not available (install ffmpeg or enable the tools download)");
+        return false;
+    }
+    int output[2], input_pipe[2] = {-1, -1}, error_pipe[2] = {-1, -1};
     if (pipe2(output, O_CLOEXEC) != 0) return false;
+    if (pipe2(error_pipe, O_CLOEXEC) != 0) {
+        close(output[0]); close(output[1]);
+        return false;
+    }
     if (is_page && pipe2(input_pipe, O_CLOEXEC) != 0) {
         close(output[0]); close(output[1]);
+        close(error_pipe[0]); close(error_pipe[1]);
         return false;
     }
     auto state = std::make_unique<PcmState>();
@@ -1151,6 +1268,7 @@ bool PcmProcess::start(const std::string& input, double start_seconds, bool is_p
             -1, 0, true, hosted);
         if (error != 0) {
             close(output[0]); close(output[1]); close(input_pipe[0]); close(input_pipe[1]);
+            close(error_pipe[0]); close(error_pipe[1]);
             return false;
         }
         state->ytdlp = static_cast<pid_t>(hosted.pid);
@@ -1161,21 +1279,28 @@ bool PcmProcess::start(const std::string& input, double start_seconds, bool is_p
         state->ytdlp_group = state->ytdlp;
         if (state->ytdlp <= 0) {
             close(output[0]); close(output[1]); close(input_pipe[0]); close(input_pipe[1]);
+            close(error_pipe[0]); close(error_pipe[1]);
             return false;
         }
     }
     Args ffmpeg{ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin"};
+    if (live && (input.rfind("http://", 0) == 0 || input.rfind("https://", 0) == 0))
+        ffmpeg.insert(ffmpeg.end(), {"-rw_timeout", "10000000"});
     if (start_seconds > 0.05) {
         char seconds[32];
         std::snprintf(seconds, sizeof seconds, "%.3f", start_seconds);
         ffmpeg.insert(ffmpeg.end(), {"-ss", seconds});
     }
     ffmpeg.insert(ffmpeg.end(), {"-i", is_page ? "pipe:0" : input, "-vn", "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1"});
-    state->ffmpeg = spawn_process(ffmpeg, is_page ? input_pipe[0] : -1, output[1], -1, background);
+    state->ffmpeg = spawn_process(ffmpeg, is_page ? input_pipe[0] : -1, output[1], error_pipe[1], background);
     state->ffmpeg_group = state->ffmpeg;
     close(output[1]);
+    close(error_pipe[1]);
     if (state->ffmpeg <= 0) {
         close(output[0]);
+        close(error_pipe[0]);
+        static std::atomic<int> told{0};
+        if (told++ < 3) L("youtube: couldn't start ffmpeg");
         if (is_page) { close(input_pipe[0]); close(input_pipe[1]); }
         if (network_page) {
             // The host helper owns and reaps this process; closing its pipes ends it.
@@ -1188,11 +1313,16 @@ bool PcmProcess::start(const std::string& input, double start_seconds, bool is_p
         return false;
     }
     if (is_page) close(input_pipe[0]);
+    {
+        const int flags = fcntl(error_pipe[0], F_GETFL, 0);
+        if (flags >= 0) fcntl(error_pipe[0], F_SETFL, flags | O_NONBLOCK);
+    }
+    state->err_fd = error_pipe[0];
     if (network_page) {
         const int yt_out = hosted.output, yt_err = hosted.errors;
         hosted.output = hosted.errors = -1;
         platform::close_started(hosted);
-        state->feeder = std::thread(feed_audio, yt_out, yt_err, input_pipe[1], &state->stop);
+        state->feeder = std::thread(feed_audio, yt_out, yt_err, input_pipe[1], &state->stop, state.get());
     } else if (is_page) {
         close(input_pipe[1]);
     }
@@ -1207,15 +1337,33 @@ bool PcmProcess::ready()
 {
     auto* state = static_cast<PcmState*>(state_);
     if (!state || has_sound_) return true;
+    drain_ffmpeg_errors(state);
     int available = 0;
     constexpr int kReadyBytes = 32768; // ~170 ms of 48 kHz stereo s16 PCM (half a default Linux pipe)
     if (ioctl(state->fd, FIONREAD, &available) != 0 || available >= kReadyBytes ||
-        (available > 0 && platform::ticks() - started_ms_ > 8000) || reap(state->ffmpeg)) {
+        (available > 0 && platform::ticks() - started_ms_ > 8000) || reap_ffmpeg(state)) {
         has_sound_ = true;
         return true;
     }
     if (platform::ticks() - started_ms_ > 60000) {
         L("youtube: no sound after a minute, giving up on this song");
+        stop();
+        return true;
+    }
+    return false;
+}
+
+bool PcmProcess::ready_stream(size_t frames)
+{
+    auto* state = static_cast<PcmState*>(state_);
+    if (!state) return true;
+    drain_ffmpeg_errors(state);
+    int available = 0;
+    if (ioctl(state->fd, FIONREAD, &available) != 0 ||
+        available >= static_cast<int>(std::min<size_t>(frames, 1u << 20) * 4) || reap_ffmpeg(state))
+        return true;
+    if (platform::ticks() - started_ms_ > 60000) {
+        L("custom-radio: live stream produced no audio for a minute, reconnecting");
         stop();
         return true;
     }
@@ -1234,6 +1382,7 @@ bool PcmProcess::discard(uint64_t& frames)
             pollfd pfd{state->fd, POLLIN, 0};
             if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
                 // Writer closed the pipe with no full frame left (EOF).
+                if (!has_sound_) tell_no_sound(state);
                 frames = 0;
                 return false;
             }
@@ -1268,7 +1417,12 @@ size_t PcmProcess::read(int16_t* out, size_t frames)
         if (n < 0 && errno == EINTR) continue;
         break;
     }
-    if (got) has_sound_ = true;
+    if (got) {
+        has_sound_ = true;
+        state->frames_read += got / 4;
+    } else if (state->frames_read == 0) {
+        tell_no_sound(state);
+    }
     return got / 4;
 }
 
@@ -1288,6 +1442,7 @@ void PcmProcess::stop()
         terminate(state->ytdlp, state->ytdlp_group);
     }
     if (state->fd >= 0) close(state->fd);
+    if (state->err_fd >= 0) close(state->err_fd);
     delete state;
 }
 

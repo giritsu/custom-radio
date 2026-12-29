@@ -1,5 +1,7 @@
 mod audio;
 mod backend;
+mod beat_lights;
+mod double_tap;
 mod entry;
 mod input;
 mod menu;
@@ -12,6 +14,7 @@ mod station_label;
 #[cfg(test)]
 mod tests;
 mod wheel;
+mod wheel_window;
 mod world_mix;
 
 unsafe extern "C" {
@@ -26,7 +29,7 @@ pub const WKTT_KEY: u32 = 0x8AA15692;
 pub static HOOK_GATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 use audio::Audio;
 use backend::{
-    CINEMATIC, DIALOGUE, FOCUSED, INTERIOR, PAUSED, POWERED, SELECTED, State, VALID, Vec3, now,
+    CALL, CINEMATIC, DIALOGUE, FOCUSED, INTERIOR, PAUSED, POWERED, SELECTED, State, VALID, Vec3, now,
 };
 use pengvin_mod::{hooks::Hooks, overlay::Overlay};
 use services::{LIFETIME, Services};
@@ -35,7 +38,7 @@ use std::{
     sync::Mutex,
 };
 
-const MOD_INFO: &[u8] = br#"{"name":"Custom Radio","author":"kunaiss & giritsu","version":"1.9.4","description":"GTA VI Custom Radio Station, ported natively to PengVIn: local music, custom covers, shuffle/repeat, in-car/world radio. F2 opens the full native Settings screen. Uses ffmpeg for local music decoding."}"#;
+const MOD_INFO: &[u8] = br#"{"name":"Custom Radio","author":"kunaiss & giritsu","version":"2.1.0","description":"Custom Radio Station, ported natively to PengVIn: local music, custom covers, shuffle/repeat, in-car/world radio. F2 opens the full native Settings screen. Uses ffmpeg for local music decoding."}"#;
 #[used]
 #[unsafe(link_section = ".pengvin.mod")]
 static MOD_METADATA: [u8; MOD_INFO.len()] = {
@@ -75,6 +78,7 @@ struct RadioSource {
     gain: f32,
     kind: u32,
     no_radio_vehicle: u32,
+    station_index: u32,
 }
 unsafe extern "C" {
     fn radio_adapter_create(
@@ -84,10 +88,11 @@ unsafe extern "C" {
         block: *const NativeBlock,
         error: *mut c_char,
         error_size: u32,
+        wheel_room: u32,
     ) -> *mut c_void;
     fn radio_adapter_tick(handle: *mut c_void, block: *const NativeBlock, source: *mut RadioSource);
+    fn radio_adapter_vehicle(handle: *mut c_void, source: *const RadioSource);
     fn radio_adapter_destroy(handle: *mut c_void);
-    fn radio_adapter_settings(handle: *mut c_void) -> u64;
 }
 struct Controller {
     audio: Box<Audio>,
@@ -100,6 +105,8 @@ struct Controller {
     ped_on_foot: u64,
     cinematic: u64,
     dialogue: u64,
+    phone_task: u64,
+    phone_active: u64,
     stopped: bool,
 }
 static CONTROLLER: Mutex<Option<Controller>> = Mutex::new(None);
@@ -296,6 +303,14 @@ fn sample(s: &Services, c: &mut Controller, source: RadioSource) -> Option<State
     {
         flags |= DIALOGUE
     }
+    let phone_in_use = |hash: u64| {
+        hash != 0
+            && s.native(hash, &[p[0]])
+                .is_some_and(|result| result[0] & 255 != 0)
+    };
+    if phone_in_use(c.phone_task) || phone_in_use(c.phone_active) {
+        flags |= CALL;
+    }
     Some(State {
         source: Vec3 {
             x: source.x,
@@ -314,6 +329,7 @@ fn sample(s: &Services, c: &mut Controller, source: RadioSource) -> Option<State
             z: c.camera[2],
         },
         flags,
+        reserved: source.station_index,
         receiver_volume: source.gain,
         radio_volume: s.radio_volume()?,
         timestamp_ns: now(),
@@ -351,15 +367,32 @@ fn sync_appearance(playback: &backend::PlaybackInfo) {
     let station = cstr_field(&playback.station);
     if !station.is_empty() {
         station_label::set_name(station);
-        metadata::set_station_name(station);
+    }
+    let active = cstr_field(&playback.active_station);
+    metadata::set_station_name(if active.is_empty() { station } else { active });
+    let count = (playback.extra_count as usize).min(playback.extra_hashes.len());
+    for index in 0..count {
+        let hash = playback.extra_hashes[index];
+        if hash != 0 {
+            station_label::set_station_name(hash, cstr_field(&playback.extra_names[index]));
+        }
     }
     wheel::sync_custom_logo(cstr_field(&playback.custom_logo));
+    let logo_count = (playback.extra_count as usize).min(playback.extra_logos.len());
+    wheel::sync_station_logos(
+        cstr_field(&playback.custom_logo_base),
+        &playback.extra_logos[..logo_count],
+        playback.show_custom != 0,
+    );
+    wheel::set_active_station(playback.active_station_index, playback.show_custom != 0);
+    wheel::set_wheel_cover_mode(playback.wheel_cover);
 }
 
 fn process_input(
     s: &Services,
     runtime: usize,
     flags: u32,
+    source: Option<&RadioSource>,
 ) -> (backend::Info, backend::PlaybackInfo) {
     let before = backend::menu_header(runtime);
     let mut snapshot = input::sample(s, menu::wants_text(before.typing));
@@ -380,6 +413,16 @@ fn process_input(
     let info = backend::info(runtime);
     let playback = backend::playback(runtime);
     sync_appearance(&playback);
+    double_tap::tick(
+        s,
+        &snapshot,
+        flags,
+        source,
+        after_toggle.active,
+        playback.double_tap != 0,
+        playback.double_tap_hash as u64,
+        playback.double_tap_index,
+    );
     let header = menu::update(
         runtime,
         &info,
@@ -412,26 +455,45 @@ pub(crate) fn tick(_frame: u32, _dt: f64, player: bool) {
     entry::set_logging(backend::logging_enabled());
     if !player || s.script_thread() == 0 {
         backend::publish(c.backend, &State::new());
-        let (info, playback) = process_input(s, c.backend, observed_flags(s));
+        let (info, playback) = process_input(s, c.backend, observed_flags(s), None);
         world_mix::sync_playback(c.backend as *mut c_void, &playback);
+        beat_lights::sync_playback(&playback);
         wheel::publish(c.backend as *mut _, Some(&info), 0);
         metadata::publish(Some(info), 0);
         return;
     }
     let mut source = RadioSource::default();
     unsafe { radio_adapter_tick(c.backend as *mut _, &block(s), &mut source) };
-    meta::set_settings(unsafe { radio_adapter_settings(c.backend as *mut _) } as usize);
+    unsafe { radio_adapter_vehicle(c.backend as *mut _, &source) };
+    {
+        let mut entries = [backend::StationEntry::default(); 90];
+        let count = backend::stations_into(c.backend as usize, &mut entries);
+        let mut pairs = [(0u32, 0usize); 90];
+        let mut objects = [0u64; 90];
+        let mut object_count = 0usize;
+        for index in 0..count {
+            pairs[index] = (entries[index].hash, entries[index].settings as usize);
+            if entries[index].station != 0 && object_count < objects.len() {
+                objects[object_count] = entries[index].station;
+                object_count += 1;
+            }
+        }
+        meta::set_station_entries(&pairs[..count]);
+        beat_lights::sync_stations(&objects[..object_count]);
+    }
     let Some(state) = sample(s, c, source) else {
         backend::publish(c.backend, &State::new());
-        let (info, playback) = process_input(s, c.backend, observed_flags(s));
+        let (info, playback) = process_input(s, c.backend, observed_flags(s), None);
         world_mix::sync_playback(c.backend as *mut c_void, &playback);
+        beat_lights::sync_playback(&playback);
         wheel::publish(c.backend as *mut _, Some(&info), 0);
         metadata::publish(Some(info), 0);
         return;
     };
     backend::publish(c.backend, &state);
-    let (info, playback) = process_input(s, c.backend, state.flags);
+    let (info, playback) = process_input(s, c.backend, state.flags, Some(&source));
     world_mix::sync_playback(c.backend as *mut c_void, &playback);
+    beat_lights::sync_playback(&playback);
     if let Some(ped) = s.native(c.ped, &[]) {
         let on_foot = source.no_radio_vehicle != 0
             || s.native(c.ped_on_foot, &[ped[0], ped[1]])
@@ -446,6 +508,9 @@ pub(crate) fn shutdown() {
     let _life = LIFETIME.write().unwrap_or_else(|error| error.into_inner());
     let services_ref = services::get();
     world_mix::shutdown();
+    wheel_window::shutdown();
+    beat_lights::shutdown();
+    double_tap::reset();
     HOOK_GATE.store(0, std::sync::atomic::Ordering::Release);
     if let Some(s) = services_ref {
         menu::release(s);
@@ -481,6 +546,8 @@ pub(crate) fn initialize(s: Services, hooks: &Hooks) -> bool {
         || !meta::stage(&s, hooks)
         || !station_label::stage(&s, hooks)
         || !metadata::stage(&s, hooks)
+        || !beat_lights::stage(&s, hooks)
+        || !wheel_window::stage(&s, hooks)
         || !world_mix::stage(&s, hooks)
     {
         return false;
@@ -562,6 +629,7 @@ pub(crate) fn initialize(s: Services, hooks: &Hooks) -> bool {
             &block(s),
             error.as_mut_ptr(),
             256,
+            wheel_window::room(),
         )
     } as usize;
     if runtime == 0 {
@@ -584,6 +652,8 @@ pub(crate) fn initialize(s: Services, hooks: &Hooks) -> bool {
         ped_on_foot: resolve("PED::IS_PED_ON_FOOT"),
         cinematic: resolve("CAMERA::IS_CINEMATIC_CAM_RENDERING"),
         dialogue: resolve("AUDIO::_IS_ANY_SPEECH_OR_CONVERSATION_PLAYING"),
+        phone_task: resolve("PED::IS_PED_RUNNING_MOBILE_PHONE_TASK"),
+        phone_active: resolve("MOBILE::_IS_PED_MOBILE_PHONE_ACTIVE"),
         monitor: monitor::Monitor::start(runtime),
         stopped: false,
     });

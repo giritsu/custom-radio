@@ -26,6 +26,8 @@ struct Config {
     bool mute_game_radio = true;
     bool shuffle = true;
     bool remember_position = false;
+    bool double_tap_custom = true;   // double-tap D-pad Right in a vehicle: radio on and tuned to Custom (#117)
+    std::string double_tap_station = "previous"; // previous or a station name/id
     int repeat_count = 1;
     bool radio_clock = true;
     int volume = 90;
@@ -66,6 +68,7 @@ struct Config {
     int lyrics_offset_ms = 0;
     std::string lyrics_font;
     bool cover_art = true;
+    int wheel_cover = 1;   // song cover on the radio wheel: 0 off, 1 stations without a logo, 2 every station
     bool wheel_volume = true;
     bool show_controls = true;
     int button_names = 0;
@@ -85,6 +88,18 @@ struct Config {
     float now_playing_seconds = 4.0f, now_playing_x = 0.0165f, now_playing_y = 0.695f;
     int media_slider = 1;
     bool spotify_auto_car = false, spotify_keep_pause = false, spotify_exit_y = true;
+    bool spotify_double_tap = true;
+    int spotify_parked_seconds = 0;
+    int spotify_door_muffle = 35;
+    int spotify_dialogue_volume = 25;
+    int spotify_call_volume = 15;
+    int spotify_cutscene_volume = 20;
+    int spotify_fade_ms = 120;
+    int spotify_hold_ms = 600;
+    int spotify_recovery_ms = 900;
+    int speech_hold_ms = 3000;
+    int ad_breaks = 0;   // % chance of a real game advert / news break after a song (#106)
+    bool club_lights = true;   // club lights and dancers follow Custom's beat/parts (#146)
     bool play_outside = true;
     float outside_range = 35.0f;
     float outside_volume = 0.7f;
@@ -95,6 +110,9 @@ struct Config {
     bool game_sound = true;
     float car_muffle = 0.5f;
     bool local_music = true;
+    bool separate_stations = false;   // each source becomes its own station on the radio wheel (restart)
+    bool show_custom = true;          // keep Custom on the radio wheel next to your stations
+    int station_limit = 89;            // most of your stations on the wheel (0..89)
     bool youtube = true;
     bool yt_auto_download = true, yt_auto_update = true;
     int yt_cache_mb = 2048;
@@ -108,6 +126,7 @@ struct Config {
     bool apple_music_launch = true;
     bool tidal = true;
     bool tidal_launch = true;
+    bool media_app = false;   // "Media app" source: any other MPRIS player or browser tab
     bool plex = true;
     bool subsonic = true;
     bool hide_uninstalled = true;
@@ -123,6 +142,8 @@ struct Config {
     std::string world_genre = "any";
     int world_share = 10;
     int car_share = -1, place_share = -1;
+    bool place_music = true;         // clubs, bars and shops with fixed music can play Custom
+    std::string place_keep;          // station hashes (hex) that stay in places all the same
 
     bool operator==(const Config&) const = default;
 };

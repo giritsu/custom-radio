@@ -28,6 +28,16 @@ void MenuHost::setup_actions()
         return sources_.add_link(copied);
     };
     actions_.paste = [this] { return options_.paste ? options_.paste() : std::string{}; };
+    actions_.add_link = [this](const std::string& copied, const std::string& name) {
+        auto text = copied;
+        if (text.empty() && options_.paste) text = options_.paste();
+        if (text.empty() && options_.paste_unavailable && options_.paste_unavailable())
+            return std::string("Could not read clipboard. Install wl-clipboard or xclip, or edit youtube.txt.");
+        return sources_.add_link(text, name);
+    };
+    actions_.rename_link = [this](const std::string& url, const std::string& name) {
+        return sources_.rename_link(url, name);
+    };
     actions_.local_files = [this] { return sources_.local_files(); };
     actions_.prepare_local_move = [this](const std::string& path) { return sources_.prepare_local_move(path); };
     actions_.links = [this] { return sources_.links(); };
@@ -48,6 +58,10 @@ void MenuHost::setup_actions()
         const bool xbox_names = xbox >= 0 ? xbox == 1 : options_.xbox_prompts && options_.xbox_prompts();
         return fm::pad_name(parse_pad(value), xbox_names);
     };
+    actions_.stations = [this] { return options_.stations ? options_.stations() : std::vector<menu::StationInfo>{}; };
+    actions_.station_groups = [this] { return options_.station_groups ? options_.station_groups() : std::vector<std::string>{}; };
+    actions_.station_set = options_.station_set;
+    actions_.stations_folder = options_.stations_folder;
 }
 
 Tick MenuHost::begin_tick(std::uint64_t now_ms)

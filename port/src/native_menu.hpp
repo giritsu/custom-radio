@@ -48,6 +48,10 @@ struct MenuOptions {
     std::function<bool()> paste_unavailable;
     std::function<menu::AudioPath()> audio;
     std::function<bool()> spotify_capture_failed, apple_capture_failed, xbox_prompts;
+    std::function<std::vector<menu::StationInfo>()> stations;
+    std::function<std::vector<std::string>()> station_groups;
+    std::function<std::string(const std::string &, const std::string &, const std::string &)> station_set;
+    std::function<std::string()> stations_folder;
 };
 
 class MenuHost {

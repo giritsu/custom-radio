@@ -35,6 +35,7 @@ pub const SPEAKER: u32 = 2048;
 // Rust-side only: a non-radio quick-select wheel or paused game overlay is up, so the
 // gameplay HUD (now playing card, song bar, lyrics) must not paint over it. C++ ignores it.
 pub const HUD_BLOCKED: u32 = 4096;
+pub const CALL: u32 = 8192;
 // UI power follows the selected game receiver, not Spotify's transport status.
 pub fn radio_on(flags: u32) -> bool {
     flags & (VALID | SELECTED | POWERED) == VALID | SELECTED | POWERED
@@ -202,10 +203,32 @@ pub struct PlaybackInfo {
     pub world_share: i32,
     pub car_share: i32,
     pub place_share: i32,
+    pub place_music: u32,
+    pub wheel_cover: u32,
+    pub double_tap: u32,
+    pub club_lights: u32,
+    pub app_source: u32,
+    pub app_yours: u32,
+    pub place_keep: [u8; 128],
     pub station: [u8; 256],
+    pub active_station: [u8; 256],
     pub source_name: [u8; 256],
     pub lyric: [u8; 1024],
     pub custom_logo: [u8; 128],
+    pub custom_logo_base: [u8; 128],
+    pub extra_count: u32,
+    pub extra_hashes: [u32; 90],
+    pub extra_names: [[u8; 64]; 90],
+    pub extra_logos: [[u8; 24]; 90],
+    pub double_tap_hash: u32,
+    pub double_tap_index: u32,
+    pub show_custom: u32,
+    pub separate_stations: u32,
+    pub extra_objects: [u64; 90],
+    pub extra_world_modes: [u32; 90],
+    pub extra_world_shares: [i32; 90],
+    pub extra_world_ready: [u32; 90],
+    pub active_station_index: u32,
 }
 impl Default for PlaybackInfo {
     fn default() -> Self {
@@ -240,10 +263,32 @@ impl Default for PlaybackInfo {
             world_share: 0,
             car_share: -1,
             place_share: -1,
+            place_music: 0,
+            wheel_cover: 1,
+            double_tap: 1,
+            club_lights: 0,
+            app_source: 0,
+            app_yours: 0,
+            place_keep: [0; 128],
             station: [0; 256],
+            active_station: [0; 256],
             source_name: [0; 256],
             lyric: [0; 1024],
             custom_logo: [0; 128],
+            custom_logo_base: [0; 128],
+            extra_count: 0,
+            extra_hashes: [0; 90],
+            extra_names: [[0; 64]; 90],
+            extra_logos: [[0; 24]; 90],
+            double_tap_hash: 0,
+            double_tap_index: 0,
+            show_custom: 1,
+            separate_stations: 0,
+            extra_objects: [0; 90],
+            extra_world_modes: [1; 90],
+            extra_world_shares: [-1; 90],
+            extra_world_ready: [0; 90],
+            active_station_index: 0,
         }
     }
 }
@@ -344,6 +389,38 @@ unsafe extern "C" {
         header: *mut TrackListHeader,
     ) -> usize;
     fn radio_adapter_jump_track(runtime: *mut c_void, station: i32, index: i32) -> i32;
+    fn radio_adapter_station_count(runtime: *mut c_void) -> usize;
+    fn radio_adapter_station_entry(
+        runtime: *mut c_void,
+        index: usize,
+        hash: *mut u32,
+        station: *mut u64,
+        settings: *mut u64,
+    );
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct StationEntry {
+    pub hash: u32,
+    pub station: u64,
+    pub settings: u64,
+}
+/// Live controller clones (Custom first, then separate wheel stations): hash, station object, settings.
+pub fn stations_into(runtime: usize, out: &mut [StationEntry]) -> usize {
+    let count = unsafe { radio_adapter_station_count(runtime as *mut _) }.min(out.len());
+    for (index, entry) in out.iter_mut().enumerate().take(count) {
+        *entry = StationEntry::default();
+        unsafe {
+            radio_adapter_station_entry(
+                runtime as *mut _,
+                index,
+                &mut entry.hash,
+                &mut entry.station,
+                &mut entry.settings,
+            )
+        };
+    }
+    count
 }
 
 pub fn input(runtime: usize, packet: &crate::input::Packet, flags: u32) {

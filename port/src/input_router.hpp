@@ -21,6 +21,10 @@ struct Context {
     PlaybackContext playback = PlaybackContext::anytime;
     bool custom_selected = false;
     bool custom_active = false;
+    // Multiple stations: the source button switches members of a group (or does nothing on
+    // Custom / a single station) instead of cycling the shared engine's source list.
+    bool (*change_source)(void* context, bool next) = nullptr;
+    void* source_context = nullptr;
 };
 
 struct Effects {
