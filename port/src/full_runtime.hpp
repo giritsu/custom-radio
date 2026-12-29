@@ -53,6 +53,7 @@ struct PlaybackInfo {
     uint32_t extra_world_modes[90];
     int32_t extra_world_shares[90];
     uint32_t extra_world_ready[90];
+    uint32_t active_station_index;
 };
 struct MenuHeader {
     uint32_t revision;

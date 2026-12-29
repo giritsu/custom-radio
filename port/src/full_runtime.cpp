@@ -2122,6 +2122,7 @@ void Runtime::publish(const sr_state& state)
         playback.extra_world_ready[i] = (separate_stations && ex.on_wheel && same_engine && app_ok &&
                                          mode != 1 && (mode == 0 || share > 0)) ? 1u : 0u;
     }
+    playback.active_station_index = (separate_stations && custom_selected) ? state.reserved : 0;
     copy_text(playback.place_keep, g_cfg.place_keep);
     if (g_cfg.cover_art) {
         bool cover_ready = false;

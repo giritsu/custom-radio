@@ -384,6 +384,7 @@ fn sync_appearance(playback: &backend::PlaybackInfo) {
         &playback.extra_logos[..logo_count],
         playback.show_custom != 0,
     );
+    wheel::set_active_station(playback.active_station_index, playback.show_custom != 0);
     wheel::set_wheel_cover_mode(playback.wheel_cover);
 }
 

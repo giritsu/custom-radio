@@ -228,6 +228,7 @@ pub struct PlaybackInfo {
     pub extra_world_modes: [u32; 90],
     pub extra_world_shares: [i32; 90],
     pub extra_world_ready: [u32; 90],
+    pub active_station_index: u32,
 }
 impl Default for PlaybackInfo {
     fn default() -> Self {
@@ -287,6 +288,7 @@ impl Default for PlaybackInfo {
             extra_world_modes: [1; 90],
             extra_world_shares: [-1; 90],
             extra_world_ready: [0; 90],
+            active_station_index: 0,
         }
     }
 }

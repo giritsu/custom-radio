@@ -715,6 +715,8 @@ struct Art {
     custom_logo_uploaded: Option<u64>,
     station_logos: Vec<StationLogo>,
     station_logo_rev: u64,
+    active_slot: usize,
+    cover_slot: usize,
     source_media: u32,
     flags: u32,
     tiles: Vec<Tile>,
@@ -767,10 +769,24 @@ static ART: Mutex<Art> = Mutex::new(Art {
     custom_logo_uploaded: None,
     station_logos: Vec::new(),
     station_logo_rev: 0,
+    active_slot: 0,
+    cover_slot: usize::MAX,
     source_media: 0,
     flags: 0,
     tiles: Vec::new(),
 });
+pub fn set_active_station(index: u32, show_custom: bool) {
+    let slot = if show_custom {
+        index as usize
+    } else if index == 0 {
+        usize::MAX
+    } else {
+        index as usize - 1
+    };
+    if let Ok(mut art) = ART.try_lock() {
+        art.active_slot = slot;
+    }
+}
 pub fn publish(runtime: *mut c_void, info: Option<&Info>, flags: u32) {
     let Ok(mut art) = ART.try_lock() else { return };
     art.flags = flags;
@@ -788,6 +804,7 @@ pub fn publish(runtime: *mut c_void, info: Option<&Info>, flags: u32) {
         art.bytes.clear();
         art.rgba_w = 0;
         art.rgba_h = 0;
+        art.cover_slot = usize::MAX;
         return;
     }
     if info.title[0] == 0 && info.artist[0] == 0 {
@@ -832,6 +849,7 @@ pub fn publish(runtime: *mut c_void, info: Option<&Info>, flags: u32) {
             art.rgba_h = h;
             art.bytes.clear();
             art.revision = info.artwork_revision;
+            art.cover_slot = art.active_slot;
             return;
         }
     }
@@ -851,6 +869,7 @@ pub fn publish(runtime: *mut c_void, info: Option<&Info>, flags: u32) {
         art.rgba_w = 0;
         art.rgba_h = 0;
         art.revision = info.artwork_revision;
+        art.cover_slot = art.active_slot;
     }
 }
 unsafe fn sync_cover(o: &Overlay, art: &mut Art) {
@@ -1095,7 +1114,15 @@ pub fn draw_art(o: &Overlay, x: f32, y: f32, w: f32, h: f32) -> bool {
         let kind = art.logo_kind();
         load_logo(o, &mut art, kind);
         sync_cover(o, &mut art);
-        paint_art(o, &art, x, y, w, h, true)
+        paint_art(
+            o,
+            &art,
+            x,
+            y,
+            w,
+            h,
+            art.cover && art.cover_slot == art.active_slot,
+        )
     }
 }
 
@@ -1170,7 +1197,7 @@ pub extern "C" fn draw(o: &Overlay) {
                     && radio_on(art.flags)
                     && cover_on_wheel(WHEEL_COVER_MODE.load(Ordering::Relaxed), own_logo);
                 let mut painted = false;
-                if allow_cover && art.cover {
+                if allow_cover && art.cover && art.cover_slot == slot {
                     painted = if art.uses_canvas(true) {
                         (o.canvas_draw)(o.ctx, art.canvas_id, px, py, pw, ph, 1., 1., 1., 1.) != 0
                     } else {
@@ -1264,6 +1291,8 @@ mod tests {
             custom_logo_uploaded: Some(0),
             station_logos: Vec::new(),
             station_logo_rev: 0,
+            active_slot: 0,
+            cover_slot: usize::MAX,
             source_media: 0,
             flags: on,
             tiles: Vec::new(),

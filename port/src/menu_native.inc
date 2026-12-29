@@ -271,6 +271,10 @@ void NativePane::refresh(){
                 paragraph(menu.binding_xbox()?"RT: Fast-forward\nLT: Rewind":"R2: Fast-forward\nL2: Rewind");
             }else if(enabled && key=="world_genre"){
                 paragraph("Applies the next time a station is chosen.");
+            }else if(enabled && value("separate_stations")=="1" &&
+                     (key=="local_music" || key=="youtube" || key=="spotify" || key=="apple_music" ||
+                      key=="tidal" || key=="media_app" || key=="plex" || key=="subsonic")){
+                paragraph("Multiple stations is on: changes to this source's station take effect the next time the game starts.");
             }else if(original_text){
                 paragraph("Custom station text is off. The wheel will keep its original text.");
             }else if(enabled && shortcut(*f) && !key.starts_with("key_scrub_")){
