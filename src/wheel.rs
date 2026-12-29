@@ -788,33 +788,46 @@ pub fn set_active_station(index: u32, show_custom: bool) {
     }
 }
 pub fn publish(runtime: *mut c_void, info: Option<&Info>, flags: u32) {
-    let Ok(mut art) = ART.try_lock() else { return };
-    art.flags = flags;
-    let Some(info) = info else { return };
-    art.source_media = info.source_media;
-    // Retain the cache for power-on, but show the Custom Radio logo while powered off.
-    if !radio_on(flags) {
+    let Some(info) = info else {
+        if let Ok(mut art) = ART.try_lock() {
+            art.flags = flags;
+        }
         return;
-    }
-    if art.revision == info.artwork_revision {
-        return;
-    }
-    if info.artwork_revision == 0 {
-        art.revision = 0;
-        art.bytes.clear();
-        art.rgba_w = 0;
-        art.rgba_h = 0;
-        art.cover_slot = usize::MAX;
-        return;
-    }
-    if info.title[0] == 0 && info.artist[0] == 0 {
-        art.bytes.clear();
-        art.rgba_w = 0;
-        art.rgba_h = 0;
-        return;
+    };
+    // Update the cheap state under the overlay lock, but fetch the cover bytes after
+    // releasing it: copying a 192x192 RGBA buffer while holding ART can make the render
+    // thread's try_lock fail and drop a wheel/menu frame.
+    {
+        let Ok(mut art) = ART.try_lock() else { return };
+        art.flags = flags;
+        art.source_media = info.source_media;
+        // Retain the cache for power-on, but show the Custom Radio logo while powered off.
+        if !radio_on(flags) {
+            return;
+        }
+        if art.revision == info.artwork_revision {
+            return;
+        }
+        if info.artwork_revision == 0 {
+            art.revision = 0;
+            art.bytes.clear();
+            art.rgba_w = 0;
+            art.rgba_h = 0;
+            art.cover_slot = usize::MAX;
+            return;
+        }
+        if info.title[0] == 0 && info.artist[0] == 0 {
+            art.bytes.clear();
+            art.rgba_w = 0;
+            art.rgba_h = 0;
+            return;
+        }
     }
     // Prefer pre-decoded RGBA8 pixels so the render thread updates a persistent
     // streaming GPU canvas in-place without decoding JPEG or recreating textures.
+    let mut rgba = Vec::new();
+    let mut rgba_w = 0u32;
+    let mut rgba_h = 0u32;
     let mut w = 0u32;
     let mut h = 0u32;
     let rgba_len = unsafe {
@@ -833,44 +846,59 @@ pub fn publish(runtime: *mut c_void, info: Option<&Info>, flags: u32) {
         && rgba_len == (w as usize).saturating_mul(h as usize).saturating_mul(4)
         && rgba_len <= 4 * 1024 * 1024
     {
-        art.rgba.resize(rgba_len, 0);
+        rgba.resize(rgba_len, 0);
         let copied = unsafe {
             spotify_radio_artwork_rgba(
                 runtime,
                 info.artwork_revision,
-                art.rgba.as_mut_ptr(),
+                rgba.as_mut_ptr(),
                 rgba_len,
                 &mut w,
                 &mut h,
             )
         };
         if copied == rgba_len {
-            art.rgba_w = w;
-            art.rgba_h = h;
-            art.bytes.clear();
-            art.revision = info.artwork_revision;
-            art.cover_slot = art.active_slot;
-            return;
+            rgba_w = w;
+            rgba_h = h;
+        } else {
+            rgba.clear();
         }
     }
-    // Fallback for minimal-deps builds without gdk-pixbuf: pass encoded JPEG/PNG bytes.
-    let n = unsafe {
-        spotify_radio_artwork(runtime, info.artwork_revision, std::ptr::null_mut(), 0)
-    };
-    if n == 0 || n > 4 * 1024 * 1024 {
+    let mut bytes = Vec::new();
+    if rgba.is_empty() {
+        // Fallback for minimal-deps builds without gdk-pixbuf: pass encoded JPEG/PNG bytes.
+        let n = unsafe {
+            spotify_radio_artwork(runtime, info.artwork_revision, std::ptr::null_mut(), 0)
+        };
+        if n > 0 && n <= 4 * 1024 * 1024 {
+            bytes.resize(n, 0);
+            if unsafe {
+                spotify_radio_artwork(runtime, info.artwork_revision, bytes.as_mut_ptr(), n)
+            } != n
+            {
+                bytes.clear();
+            }
+        }
+    }
+    if rgba.is_empty() && bytes.is_empty() {
         return;
     }
-    let mut bytes = vec![0; n];
-    if unsafe {
-        spotify_radio_artwork(runtime, info.artwork_revision, bytes.as_mut_ptr(), n)
-    } == n
-    {
+    let Ok(mut art) = ART.try_lock() else { return };
+    if !radio_on(art.flags) || art.revision == info.artwork_revision {
+        return;
+    }
+    if !rgba.is_empty() {
+        art.rgba = rgba;
+        art.rgba_w = rgba_w;
+        art.rgba_h = rgba_h;
+        art.bytes.clear();
+    } else {
         art.bytes = bytes;
         art.rgba_w = 0;
         art.rgba_h = 0;
-        art.revision = info.artwork_revision;
-        art.cover_slot = art.active_slot;
     }
+    art.revision = info.artwork_revision;
+    art.cover_slot = art.active_slot;
 }
 unsafe fn sync_cover(o: &Overlay, art: &mut Art) {
     if art.uploaded == Some(art.revision) {
