@@ -378,6 +378,12 @@ fn sync_appearance(playback: &backend::PlaybackInfo) {
         }
     }
     wheel::sync_custom_logo(cstr_field(&playback.custom_logo));
+    let logo_count = (playback.extra_count as usize).min(playback.extra_logos.len());
+    wheel::sync_station_logos(
+        cstr_field(&playback.custom_logo_base),
+        &playback.extra_logos[..logo_count],
+        playback.show_custom != 0,
+    );
     wheel::set_wheel_cover_mode(playback.wheel_cover);
 }
 

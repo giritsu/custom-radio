@@ -46,6 +46,9 @@ const LOGO_KEYS: [u64; 4] = [
 const COVER_KEY: u64 = 0x53504f54434f5645;
 const MAX_LOGO_BYTES: usize = 4 * 1024 * 1024;
 const LOGO_POLL_NS: u64 = 2_000_000_000;
+const LOGO_DEFAULT_KEY: u64 = 0x43524c4f474f3030;
+const STATION_LOGO_KEY_BASE: u64 = 0x53544154494f4e00;
+const STOCK_WHEEL_STATIONS: usize = 22;
 static WHEEL_COVER_MODE: AtomicU32 = AtomicU32::new(1);
 
 /// wheel_cover: 0 station logo only, 1 stations without their own logo (Custom's built-in artwork),
@@ -82,6 +85,170 @@ static LOGO_WATCHER: Mutex<LogoWatcher> = Mutex::new(LogoWatcher {
     loaded_custom: false,
     resolved: String::new(),
 });
+
+struct CachedLogo {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+    bytes: Option<Vec<u8>>,
+}
+struct StationLogoStore {
+    data_dir: Option<PathBuf>,
+    base: String,
+    extras: Vec<String>,
+    show_custom: bool,
+    last_check_ns: u64,
+    files: Vec<(String, CachedLogo)>,
+}
+static STATION_LOGOS: Mutex<StationLogoStore> = Mutex::new(StationLogoStore {
+    data_dir: None,
+    base: String::new(),
+    extras: Vec::new(),
+    show_custom: true,
+    last_check_ns: 0,
+    files: Vec::new(),
+});
+
+fn cstr24(raw: &[u8; 24]) -> &str {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    std::str::from_utf8(&raw[..end]).unwrap_or("")
+}
+
+fn cached_logo(
+    dir: &Path,
+    key: &str,
+    candidates: &[&str],
+    files: &mut Vec<(String, CachedLogo)>,
+) -> Option<Vec<u8>> {
+    for candidate in candidates {
+        let path = dir.join(candidate);
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_LOGO_BYTES as u64 {
+            continue;
+        }
+        let len = meta.len();
+        let modified = meta.modified().ok();
+        if let Some((_, entry)) = files.iter().find(|(name, _)| name == key)
+            && entry.path == path
+            && entry.len == len
+            && entry.modified == modified
+        {
+            return entry.bytes.clone();
+        }
+        let bytes = std::fs::read(&path)
+            .ok()
+            .filter(|bytes| bytes.len() <= MAX_LOGO_BYTES && looks_like_logo_image(bytes));
+        let entry = CachedLogo {
+            path: path.clone(),
+            len,
+            modified,
+            bytes: bytes.clone(),
+        };
+        if let Some((_, slot)) = files.iter_mut().find(|(name, _)| name == key) {
+            *slot = entry;
+        } else {
+            files.push((key.to_string(), entry));
+        }
+        return bytes;
+    }
+    if let Some((_, slot)) = files.iter_mut().find(|(name, _)| name == key) {
+        slot.path = PathBuf::new();
+        slot.len = 0;
+        slot.modified = None;
+        slot.bytes = None;
+    }
+    None
+}
+
+/// One logo per wheel station, in the carousel's own order: Custom (when shown) followed
+/// by the extra station folders. A station without its own logo falls back to Custom's.
+pub fn sync_station_logos(base: &str, extra_logos: &[[u8; 24]], show_custom: bool) {
+    let base = base.trim();
+    let mut store = STATION_LOGOS.lock().unwrap_or_else(|e| e.into_inner());
+    let same_names = store.show_custom == show_custom
+        && store.base == base
+        && store.extras.len() == extra_logos.len()
+        && store
+            .extras
+            .iter()
+            .zip(extra_logos)
+            .all(|(name, raw)| name.as_str() == cstr24(raw));
+    let now_ns = now();
+    if same_names && now_ns.saturating_sub(store.last_check_ns) < LOGO_POLL_NS {
+        return;
+    }
+    store.last_check_ns = now_ns;
+    if !same_names {
+        store.base = base.to_string();
+        store.extras = extra_logos.iter().map(|raw| cstr24(raw).to_string()).collect();
+        store.show_custom = show_custom;
+    }
+    let Some(dir) = store.data_dir.clone() else { return };
+    let base_name = store.base.clone();
+    let base_candidates = logo_candidates(&base_name);
+    let base_bytes = cached_logo(&dir, "custom", &base_candidates, &mut store.files);
+    let base_own = base_bytes.is_some();
+    let extras = store.extras.clone();
+    let show_custom = store.show_custom;
+    let mut specs: Vec<(Option<Vec<u8>>, bool)> = Vec::new();
+    if show_custom {
+        specs.push((base_bytes.clone(), base_own));
+    }
+    for name in &extras {
+        if name.is_empty() {
+            specs.push((base_bytes.clone(), false));
+            continue;
+        }
+        let candidates = if is_safe_logo_filename(name) {
+            vec![name.as_str()]
+        } else {
+            Vec::new()
+        };
+        let bytes = cached_logo(&dir, &format!("extra:{name}"), &candidates, &mut store.files);
+        if bytes.is_some() {
+            specs.push((bytes, true));
+        } else {
+            specs.push((base_bytes.clone(), false));
+        }
+    }
+    if let Ok(mut art) = ART.lock() {
+        let mut next = Vec::with_capacity(specs.len());
+        let mut revision = art.station_logo_rev;
+        let mut changed = art.station_logos.len() != specs.len();
+        for (index, (bytes, own_logo)) in specs.into_iter().enumerate() {
+            if let Some(old) = art.station_logos.get(index)
+                && old.own_logo == own_logo
+                && old.bytes == bytes
+            {
+                next.push(StationLogo {
+                    bytes: old.bytes.clone(),
+                    own_logo,
+                    rev: old.rev,
+                    uploaded: old.uploaded,
+                    texture_loaded: old.texture_loaded,
+                });
+                continue;
+            }
+            revision = revision.wrapping_add(1);
+            changed = true;
+            let texture_loaded = art
+                .station_logos
+                .get(index)
+                .is_some_and(|old| old.texture_loaded);
+            next.push(StationLogo {
+                bytes,
+                own_logo,
+                rev: revision,
+                uploaded: None,
+                texture_loaded,
+            });
+        }
+        if changed {
+            art.station_logo_rev = revision;
+            art.station_logos = next;
+        }
+    }
+}
 /// Logo files to try, in order: the configured name, then the station logo generated from the
 /// first song's cover (#171). An empty configured name means the built-in artwork.
 fn logo_candidates(name: &str) -> Vec<&str> {
@@ -122,6 +289,11 @@ pub fn set_data_dir(dir: &Path) {
     let mut watcher = LOGO_WATCHER.lock().unwrap_or_else(|e| e.into_inner());
     watcher.data_dir = Some(dir.to_path_buf());
     watcher.last_check_ns = 0;
+    if let Ok(mut store) = STATION_LOGOS.lock() {
+        store.data_dir = Some(dir.to_path_buf());
+        store.last_check_ns = 0;
+        store.files.clear();
+    }
 }
 
 pub fn sync_custom_logo(raw_filename: &str) {
@@ -294,6 +466,7 @@ pub fn fields(
 #[derive(Clone, Copy, Default)]
 struct Tile {
     rect: Rect,
+    layout_x: f32,
     clip: Rect,
     selected: bool,
     visible: bool,
@@ -334,13 +507,16 @@ fn measure_tile(
     let clip = Rect::read(s, viewport)?;
     let scroll = Rect::read(s, list)?;
     let root = Rect::read(s, context + 0x18)?;
-    let mut rect = Rect::read(s, content)?;
+    let raw = Rect::read(s, content)?;
+    let layout_x = raw.x;
+    let mut rect = raw;
     // Children retain their layout origin while the carousel scrolls its list.
     rect.x += scroll.x - clip.x;
     rect.y += scroll.y - clip.y;
     let selected = (rect.x + rect.w * 0.5 - (clip.x + clip.w * 0.5)).abs() < 2.;
     Some(Tile {
         rect: rect.normalized(root)?,
+        layout_x,
         clip: clip.normalized(root)?,
         selected,
         visible: visible(s, image, context + 0x18),
@@ -533,12 +709,22 @@ struct Art {
     uploaded: Option<u64>,
     cover: bool,
     logos: [bool; 4],
+    default_logo: bool,
     custom_logo: Option<Vec<u8>>,
     custom_logo_rev: u64,
     custom_logo_uploaded: Option<u64>,
+    station_logos: Vec<StationLogo>,
+    station_logo_rev: u64,
     source_media: u32,
     flags: u32,
     tiles: Vec<Tile>,
+}
+struct StationLogo {
+    bytes: Option<Vec<u8>>,
+    own_logo: bool,
+    rev: u64,
+    uploaded: Option<u64>,
+    texture_loaded: bool,
 }
 impl Art {
     fn logo_kind(&self) -> usize {
@@ -575,9 +761,12 @@ static ART: Mutex<Art> = Mutex::new(Art {
     uploaded: None,
     cover: false,
     logos: [false; 4],
+    default_logo: false,
     custom_logo: None,
     custom_logo_rev: 0,
     custom_logo_uploaded: None,
+    station_logos: Vec::new(),
+    station_logo_rev: 0,
     source_media: 0,
     flags: 0,
     tiles: Vec::new(),
@@ -733,6 +922,104 @@ unsafe fn paint_art(
         }
     }
 }
+fn station_logo_key(slot: usize) -> u64 {
+    STATION_LOGO_KEY_BASE.wrapping_add(slot as u64)
+}
+unsafe fn load_default_logo(o: &Overlay, art: &mut Art) {
+    if art.default_logo {
+        return;
+    }
+    let mut width = 0;
+    let mut height = 0;
+    art.default_logo = unsafe {
+        (o.image_load_memory)(
+            o.ctx,
+            LOGO_DEFAULT_KEY,
+            LOGO_CUSTOM.as_ptr(),
+            LOGO_CUSTOM.len(),
+            &mut width,
+            &mut height,
+        )
+    } != 0;
+}
+unsafe fn load_station_logo(o: &Overlay, art: &mut Art, slot: usize) {
+    let Some(item) = art.station_logos.get_mut(slot) else { return };
+    let Some(bytes) = item.bytes.as_deref() else { return };
+    if item.uploaded == Some(item.rev) {
+        return;
+    }
+    let key = station_logo_key(slot);
+    let mut width = 0;
+    let mut height = 0;
+    if item.texture_loaded {
+        unsafe { (o.image_release_memory)(o.ctx, key) };
+        item.texture_loaded = false;
+    }
+    let loaded = unsafe {
+        (o.image_load_memory)(o.ctx, key, bytes.as_ptr(), bytes.len(), &mut width, &mut height)
+    } != 0;
+    item.uploaded = if loaded { Some(item.rev) } else { None };
+    item.texture_loaded = loaded;
+}
+/// Maps wheel tile layout positions to the visible custom stations (Custom when shown,
+/// then extra stations), using carousel geometry. Wraparound twins share the same slot.
+fn station_slots_for_layout(layouts: &[f32], count: usize) -> Vec<usize> {
+    let mut out = vec![0usize; layouts.len()];
+    if count <= 1 || layouts.is_empty() {
+        return out;
+    }
+    let mut xs: Vec<f32> = layouts.iter().copied().filter(|x| x.is_finite()).collect();
+    if xs.len() < 2 {
+        return out;
+    }
+    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    xs.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+    if xs.len() < 2 {
+        return out;
+    }
+    let mut spacing = f32::INFINITY;
+    for pair in xs.windows(2) {
+        let d = pair[1] - pair[0];
+        if d > 0.5 && d < spacing {
+            spacing = d;
+        }
+    }
+    if !spacing.is_finite() || spacing < 1.0 {
+        return out;
+    }
+    let total = STOCK_WHEEL_STATIONS + count;
+    let residues: Vec<usize> = layouts
+        .iter()
+        .map(|x| {
+            let q = if x.is_finite() {
+                (*x / spacing).round() as i64
+            } else {
+                0
+            };
+            q.rem_euclid(total as i64) as usize
+        })
+        .collect();
+    let mut unique = residues.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    if unique.len() == count {
+        for shift in 0..total {
+            if residues.iter().all(|r| {
+                let s = (r + shift) % total;
+                s >= STOCK_WHEEL_STATIONS
+            }) {
+                for (index, r) in residues.iter().enumerate() {
+                    out[index] = (r + shift) % total - STOCK_WHEEL_STATIONS;
+                }
+                return out;
+            }
+        }
+    }
+    for (index, slot) in out.iter_mut().enumerate() {
+        *slot = index.min(count - 1);
+    }
+    out
+}
 unsafe fn load_logo(o: &Overlay, art: &mut Art, kind: usize) {
     if kind >= LOGOS.len() {
         return;
@@ -853,20 +1140,20 @@ pub extern "C" fn draw(o: &Overlay) {
         if !any_visible {
             return;
         }
-        let allow_cover = cover_on_wheel(
-            WHEEL_COVER_MODE.load(Ordering::Relaxed),
-            art.custom_logo.is_some(),
-        );
+        let layouts: Vec<f32> = live_tiles.iter().map(|tile| tile.layout_x).collect();
+        let slots = station_slots_for_layout(&layouts, art.station_logos.len());
         unsafe {
-            let kind = art.logo_kind();
-            load_logo(o, &mut art, kind);
             sync_cover(o, &mut art);
-            for t in live_tiles {
+            for (tile_index, t) in live_tiles.iter().enumerate() {
                 let r = t.rect;
                 let c = t.clip;
                 if r.x + r.w <= c.x || r.x >= c.x + c.w {
                     continue;
                 }
+                let px = r.x * o.width;
+                let py = r.y * o.height;
+                let pw = r.w * o.width;
+                let ph = r.h * o.height;
                 (o.push_clip)(
                     o.ctx,
                     c.x * o.width,
@@ -874,15 +1161,76 @@ pub extern "C" fn draw(o: &Overlay) {
                     c.w * o.width,
                     c.h * o.height,
                 );
-                paint_art(
-                    o,
-                    &art,
-                    r.x * o.width,
-                    r.y * o.height,
-                    r.w * o.width,
-                    r.h * o.height,
-                    allow_cover,
-                );
+                let slot = slots.get(tile_index).copied().unwrap_or(0);
+                let (own_logo, has_logo) = art
+                    .station_logos
+                    .get(slot)
+                    .map_or((false, false), |logo| (logo.own_logo, logo.bytes.is_some()));
+                let allow_cover = t.selected
+                    && radio_on(art.flags)
+                    && cover_on_wheel(WHEEL_COVER_MODE.load(Ordering::Relaxed), own_logo);
+                let mut painted = false;
+                if allow_cover && art.cover {
+                    painted = if art.uses_canvas(true) {
+                        (o.canvas_draw)(o.ctx, art.canvas_id, px, py, pw, ph, 1., 1., 1., 1.) != 0
+                    } else {
+                        (o.image_draw_memory)(
+                            o.ctx, COVER_KEY, px, py, pw, ph, 1., 1., 1., 1., 0,
+                        ) != 0
+                    };
+                }
+                if !painted {
+                    if has_logo {
+                        load_station_logo(o, &mut art, slot);
+                        (o.image_draw_memory)(
+                            o.ctx,
+                            station_logo_key(slot),
+                            px,
+                            py,
+                            pw,
+                            ph,
+                            1.,
+                            1.,
+                            1.,
+                            1.,
+                            0,
+                        );
+                    } else if t.selected
+                        && radio_on(art.flags)
+                        && (1..=3).contains(&art.source_media)
+                    {
+                        let kind = art.source_media as usize;
+                        load_logo(o, &mut art, kind);
+                        (o.image_draw_memory)(
+                            o.ctx,
+                            LOGO_KEYS[kind],
+                            px,
+                            py,
+                            pw,
+                            ph,
+                            1.,
+                            1.,
+                            1.,
+                            1.,
+                            0,
+                        );
+                    } else {
+                        load_default_logo(o, &mut art);
+                        (o.image_draw_memory)(
+                            o.ctx,
+                            LOGO_DEFAULT_KEY,
+                            px,
+                            py,
+                            pw,
+                            ph,
+                            1.,
+                            1.,
+                            1.,
+                            1.,
+                            0,
+                        );
+                    }
+                }
                 (o.pop_clip)(o.ctx);
             }
         }
@@ -910,9 +1258,12 @@ mod tests {
             uploaded: Some(42),
             cover: true,
             logos: [true; 4],
+            default_logo: false,
             custom_logo: None,
             custom_logo_rev: 0,
             custom_logo_uploaded: Some(0),
+            station_logos: Vec::new(),
+            station_logo_rev: 0,
             source_media: 0,
             flags: on,
             tiles: Vec::new(),
@@ -1129,6 +1480,22 @@ mod tests {
         let found = REGISTRY.with(|r| discover_tiles(&s, r.borrow().as_ref().unwrap())).unwrap();
         assert_eq!(found.len(), 3);
         assert!(selected(&s, context).is_some());
+    }
+
+    #[test]
+    fn station_slots_follow_carousel_geometry_and_wraparound_twins() {
+        let spacing = 248.0f32;
+        let offset = 1234.0f32;
+        // Custom + 4 extras: wheel slots 22..26, plus the wraparound twin of slot 26.
+        let mut layouts: Vec<f32> = (22..27).map(|slot| offset + slot as f32 * spacing).collect();
+        layouts.push(offset - spacing);
+        assert_eq!(station_slots_for_layout(&layouts, 5), vec![0, 1, 2, 3, 4, 4]);
+        // Custom hidden: extras take slots 22..25 of a 26-entry wheel.
+        let mut hidden: Vec<f32> = (22..26).map(|slot| offset + slot as f32 * spacing).collect();
+        hidden.push(offset - spacing);
+        assert_eq!(station_slots_for_layout(&hidden, 4), vec![0, 1, 2, 3, 3]);
+        // A single station (and its twin) always maps to Custom's slot.
+        assert_eq!(station_slots_for_layout(&[100.0, 100.0 - 23.0 * spacing], 1), vec![0, 0]);
     }
 
     #[test]

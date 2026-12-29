@@ -40,9 +40,11 @@ struct PlaybackInfo {
     char source[256];
     char lyric[1024];
     char custom_logo[128];
+    char custom_logo_base[128];
     uint32_t extra_count;
     uint32_t extra_hashes[90];
     char extra_names[90][64];
+    char extra_logos[90][24];
     uint32_t double_tap_hash;
     uint32_t double_tap_index;
     uint32_t show_custom;

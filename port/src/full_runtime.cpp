@@ -346,6 +346,7 @@ struct Runtime {
     std::string active_station;
     bool active_station_synced = false;
     bool custom_logo_synced = false;
+    bool custom_logo_base_synced = false;
     uint64_t skip_request_ms = 0;
     bool custom_selected = false;
     bool heard_logged = false;
@@ -456,6 +457,7 @@ struct Runtime {
     Lyrics lyrics;
     std::string station_name = "Custom";
     std::string custom_logo = "logo.png";
+    std::string custom_logo_base = "logo.png";
     std::atomic_bool xbox_prompts{true};
     bool menu_open = false;
     float dialogue_gain = 1.0f;
@@ -1947,11 +1949,17 @@ void Runtime::publish(const sr_state& state)
     }
     const ExtraStation* active_extra = (separate_stations && custom_selected)
         ? extra_for_wheel(state.reserved) : nullptr;
-    const std::string wanted_logo = active_extra ? active_extra->logo_file : g_cfg.custom_logo;
+    const std::string wanted_logo = active_extra && !active_extra->logo_file.empty()
+        ? active_extra->logo_file : g_cfg.custom_logo;
     const bool logo_changed = !custom_logo_synced || custom_logo != wanted_logo;
     if (logo_changed) {
         custom_logo = wanted_logo;
         custom_logo_synced = true;
+    }
+    const bool base_logo_changed = !custom_logo_base_synced || custom_logo_base != g_cfg.custom_logo;
+    if (base_logo_changed) {
+        custom_logo_base = g_cfg.custom_logo;
+        custom_logo_base_synced = true;
     }
     // The metadata label belongs to the station you are listening to: Custom's own name on
     // Custom, the station's name on a separate wheel station (upstream per-station names).
@@ -2001,9 +2009,11 @@ void Runtime::publish(const sr_state& state)
                     display += " (" + std::to_string(at + 1) + " of " + std::to_string(extra.members.size()) + ")";
                 }
                 copy_text(playback.extra_names[i], display);
+                copy_text(playback.extra_logos[i], extra.logo_file);
             } else {
                 playback.extra_hashes[i] = 0;
                 copy_text(playback.extra_names[i], "");
+                copy_text(playback.extra_logos[i], "");
             }
         }
         extra_playback_dirty = false;
@@ -2011,6 +2021,7 @@ void Runtime::publish(const sr_state& state)
     if (station_changed) copy_text(playback.station, station_name);
     if (active_station_changed) copy_text(playback.active_station, active_station);
     if (logo_changed) copy_text(playback.custom_logo, custom_logo);
+    if (base_logo_changed) copy_text(playback.custom_logo_base, custom_logo_base);
     if (current_engine_station != cached_source_station || current_station_visible != cached_source_visible ||
         source_name_dirty) {
         cached_source_station = current_engine_station;
@@ -2416,13 +2427,16 @@ void Runtime::init(std::string config_error)
     g_logging_enabled.store(g_cfg.logging, std::memory_order_release);
     station_name = g_cfg.station_name;
     custom_logo = g_cfg.custom_logo;
+    custom_logo_base = g_cfg.custom_logo;
     active_station = station_name;
     copy_text(playback.station, station_name);
     copy_text(playback.active_station, active_station);
     copy_text(playback.custom_logo, custom_logo);
+    copy_text(playback.custom_logo_base, custom_logo_base);
     station_name_synced = true;
     active_station_synced = true;
     custom_logo_synced = true;
+    custom_logo_base_synced = true;
     build_sources();
     artwork.set_covers_dir(platform::path_text(data / "cache" / "covers"));
     artwork.start(&log_line);
