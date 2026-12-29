@@ -435,6 +435,22 @@ struct Mp3Stream : Source {
     size_t read(int16_t* o, size_t f) override { return ok ? (size_t)drmp3_read_pcm_frames_s16(&mp3, f, o) : 0; }
 };
 
+// An internet radio stream from streams.txt (#112): ffmpeg decodes AAC / HLS / MP3 straight from the
+// URL and writes 48 kHz stereo PCM; the engine reconnects when it ends.
+struct LiveSource : Source {
+    PcmProcess proc;
+    explicit LiveSource(const std::string& url, const std::string& name)
+    {
+        channels = 2;
+        rate = 48000;
+        title = song = name;
+        if (!proc.start(url, 0, false, false, true)) rate = 0;
+    }
+    bool can_crossfade() const override { return false; }
+    bool waiting() override { return rate != 0 && !proc.ready_stream(rate / 20); }
+    size_t read(int16_t* out, size_t frames) override { return proc.read(out, frames); }
+};
+
 // Pulls the first stream URL out of an .m3u / .pls playlist body.
 std::string playlist_first_url(const std::string& body)
 {
@@ -1102,16 +1118,17 @@ void RadioEngine::worker()
             const float v = volume_gain(volume_.load());
             // Through the game: the desktop player's sound is recorded and fed to Custom like local music,
             // and the app itself is turned down so it isn't heard directly. If recording doesn't work, it
-            // plays directly. Both capturable apps are desktop apps (Spotify, TIDAL).
+            // plays directly. Capturable apps are desktop apps or browser tabs (Spotify, Apple Music,
+            // TIDAL and the Media app source).
             const SpotifyState sp = spotify_state();
             const bool failed = spotcap_failed(media);
-            const bool feed = play && game_feed_.load() && !failed && (media == 1 || media == 2 || media == 3) &&
+            const bool feed = play && game_feed_.load() && !failed && media >= 1 && media <= 4 &&
                               sp.target == media && sp.found && sp.desktop_app;
             spotcap_set(feed, v, media);
             game_feed_set_live(feed);
             spotify_set_direct(!feed);
             spotify_set_volume(feed ? kSpotifyQuietVolume : std::min(1.0f, v * gain_.load()));
-            const char* app = media == 2 ? "Apple Music" : media == 3 ? "TIDAL" : "Spotify";
+            const char* app = media == 2 ? "Apple Music" : media == 3 ? "TIDAL" : media == 4 ? "Media app" : "Spotify";
             if (sp.target != media) {
                 // The controller hasn't switched over yet: don't show the last app's song.
                 np_len_ = 0; np_pos_ = 0; seek_ms_ = 0;
@@ -1375,6 +1392,9 @@ void RadioEngine::worker()
                     np_rate_ = src->rate;
                     np_pos_ = 0;
                 }
+            } else if (s.live_ffmpeg) {
+                auto live = std::make_unique<LiveSource>(s.url, narrow(s.name));
+                if (live->rate) src = std::move(live);
             } else {
                 src = open_stream(s.url, log_, &station_gen_, gen);
             }

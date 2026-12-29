@@ -32,6 +32,8 @@ struct PlaybackInfo {
     float bar_x, bar_y, bar_w, bar_h, bar_text;
     uint32_t bar_color, lyrics_color;
     int32_t world_mode, world_share, car_share, place_share;
+    uint32_t place_music, wheel_cover, double_tap;
+    char place_keep[128];
     char station[256];
     char source[256];
     char lyric[1024];

@@ -208,6 +208,7 @@ Config parse_config(const std::string& text)
         else if (key == "MUTE_GAME_RADIO") c.mute_game_radio = std::atoi(value.c_str()) != 0;
         else if (key == "SHUFFLE") c.shuffle = std::atoi(value.c_str()) != 0;
         else if (key == "REMEMBER_POSITION") c.remember_position = std::atoi(value.c_str()) != 0;
+        else if (key == "DOUBLE_TAP_CUSTOM") c.double_tap_custom = std::atoi(value.c_str()) != 0;
         else if (key == "REPEAT_COUNT") c.repeat_count = std::clamp(std::atoi(value.c_str()), 0, 99);
         else if (key == "RADIO_CLOCK") c.radio_clock = std::atoi(value.c_str()) != 0;
         else if (key == "VOLUME") c.volume = std::atoi(value.c_str());
@@ -240,6 +241,8 @@ Config parse_config(const std::string& text)
         else if (key == "WORLD_SHARE") c.world_share = std::atoi(value.c_str());
         else if (key == "CAR_SHARE") c.car_share = value.empty() ? -1 : std::atoi(value.c_str());
         else if (key == "PLACE_SHARE") c.place_share = value.empty() ? -1 : std::atoi(value.c_str());
+        else if (key == "PLACE_MUSIC") c.place_music = std::atoi(value.c_str()) != 0;
+        else if (key == "PLACE_KEEP") c.place_keep = value;
         else if (key == "SPOTIFY_BOOST") c.spotify_boost = static_cast<float>(std::atof(value.c_str()));
         else if (key == "APPLE_MUSIC_BOOST") c.apple_music_boost = static_cast<float>(std::atof(value.c_str()));
         else if (key == "APPLE_MUSIC_LAUNCH") c.apple_music_launch = std::atoi(value.c_str()) != 0;
@@ -249,6 +252,7 @@ Config parse_config(const std::string& text)
         else if (key == "SUBSONIC") c.subsonic = std::atoi(value.c_str()) != 0;
         else if (key == "TIDAL") c.tidal = std::atoi(value.c_str()) != 0;
         else if (key == "TIDAL_LAUNCH") c.tidal_launch = std::atoi(value.c_str()) != 0;
+        else if (key == "MEDIA_APP") c.media_app = std::atoi(value.c_str()) != 0;
         else if (key == "HIDE_UNINSTALLED") c.hide_uninstalled = std::atoi(value.c_str()) != 0;
         else if (key == "LOGGING") c.logging = std::atoi(value.c_str()) != 0;
         else if (key == "YOUTUBE_AUTO_DOWNLOAD") c.yt_auto_download = std::atoi(value.c_str()) != 0;
@@ -314,6 +318,7 @@ Config parse_config(const std::string& text)
         else if (key == "LYRICS_OFFSET_MS") c.lyrics_offset_ms = std::clamp(std::atoi(value.c_str()), -10000, 10000);
         else if (key == "LYRICS_FONT") c.lyrics_font = trim_config(value);
         else if (key == "COVER_ART") c.cover_art = std::atoi(value.c_str()) != 0;
+        else if (key == "WHEEL_COVER") c.wheel_cover = std::clamp(std::atoi(value.c_str()), 0, 2);
     });
     if (preset) {
         for (const auto& [key, value] : preset->bindings) parse_binding(c, upper_copy(key), value);

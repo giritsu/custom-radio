@@ -22,13 +22,16 @@ namespace {
 LogFn g_log = nullptr;
 std::atomic<bool> g_run{false}, g_on{false};
 std::atomic<int> g_target{1};
-std::atomic<bool> g_ok[4]{};
-std::atomic<bool> g_failed[4]{};
+std::atomic<bool> g_ok[5]{};
+std::atomic<bool> g_failed[5]{};
 std::atomic<float> g_gain{1.0f}, g_boost{1.0f}, g_apple_boost{1.0f};
 std::thread g_thread;
 
-int clamp_target(int target) { return target == 2 || target == 3 ? target : 1; }
-const char* target_name(int target) { return target == 2 ? "Apple Music" : target == 3 ? "TIDAL" : "Spotify"; }
+int clamp_target(int target) { return target >= 2 && target <= 4 ? target : 1; }
+const char* target_name(int target)
+{
+    return target == 2 ? "Apple Music" : target == 3 ? "TIDAL" : target == 4 ? "Media app" : "Spotify";
+}
 
 struct AutoLevel {
     double level_ms = -1.0;
@@ -66,7 +69,7 @@ void run()
     try { pipe->start(); }
     catch (const std::exception& error) {
         if (g_log) g_log("media: per-app PipeWire capture unavailable: %s", error.what());
-        for (int target = 1; target <= 3; ++target) g_failed[target] = true;
+        for (int target = 1; target <= 4; ++target) g_failed[target] = true;
         pipe.reset();
     }
 
@@ -129,7 +132,8 @@ void run()
         }
         size_t frames = 0;
         while ((frames = pipe->read(input.data(), input.size() / 2)) != 0) {
-            level.apply(input.data(), frames, pcm.data(), target == 2 ? g_apple_boost.load() : g_boost.load());
+            level.apply(input.data(), frames, pcm.data(),
+                        target == 2 ? g_apple_boost.load() : target == 4 ? 1.0f : g_boost.load());
             game_feed_push(pcm.data(), frames, 48000, g_gain.load());
         }
         platform::sleep_ms(5);

@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicUsize, Ordering},
     },
     time::SystemTime,
 };
@@ -41,6 +41,23 @@ const LOGO_KEYS: [u64; 4] = [
 const COVER_KEY: u64 = 0x53504f54434f5645;
 const MAX_LOGO_BYTES: usize = 4 * 1024 * 1024;
 const LOGO_POLL_NS: u64 = 2_000_000_000;
+static WHEEL_COVER_MODE: AtomicU32 = AtomicU32::new(1);
+
+/// wheel_cover: 0 station logo only, 1 stations without their own logo (Custom's built-in artwork),
+/// 2 every station (#145).
+pub fn set_wheel_cover_mode(mode: u32) {
+    WHEEL_COVER_MODE.store(mode.min(2), Ordering::Relaxed);
+}
+
+fn cover_on_wheel(mode: u32, has_logo: bool) -> bool {
+    match mode {
+        0 => false,
+        2 => true,
+        _ => !has_logo,
+    }
+}
+
+const AUTO_LOGO_FILE: &str = "logo-from-songs.jpg";
 
 struct LogoWatcher {
     data_dir: Option<PathBuf>,
@@ -49,6 +66,7 @@ struct LogoWatcher {
     file_len: u64,
     modified: Option<SystemTime>,
     loaded_custom: bool,
+    resolved: String,
 }
 static LOGO_WATCHER: Mutex<LogoWatcher> = Mutex::new(LogoWatcher {
     data_dir: None,
@@ -57,7 +75,20 @@ static LOGO_WATCHER: Mutex<LogoWatcher> = Mutex::new(LogoWatcher {
     file_len: 0,
     modified: None,
     loaded_custom: false,
+    resolved: String::new(),
 });
+/// Logo files to try, in order: the configured name, then the station logo generated from the
+/// first song's cover (#171). An empty configured name means the built-in artwork.
+fn logo_candidates(name: &str) -> Vec<&str> {
+    if !is_safe_logo_filename(name) {
+        return Vec::new();
+    }
+    if name == AUTO_LOGO_FILE {
+        vec![name]
+    } else {
+        vec![name, AUTO_LOGO_FILE]
+    }
+}
 
 fn is_safe_logo_filename(name: &str) -> bool {
     !name.is_empty()
@@ -101,21 +132,24 @@ pub fn sync_custom_logo(raw_filename: &str) {
         watcher.filename = name.to_string();
         watcher.file_len = 0;
         watcher.modified = None;
+        watcher.resolved.clear();
     }
-    let path = if is_safe_logo_filename(name) {
-        watcher.data_dir.as_ref().map(|dir| dir.join(name))
-    } else {
-        None
-    };
-    if let Some(path) = path
-        && let Ok(meta) = std::fs::metadata(&path)
-        && meta.is_file()
-        && meta.len() > 0
-        && meta.len() <= MAX_LOGO_BYTES as u64
-    {
+    let data_dir = watcher.data_dir.clone();
+    let candidates = logo_candidates(name);
+    for candidate in candidates {
+        let Some(dir) = data_dir.as_ref() else { continue };
+        let path = dir.join(candidate);
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_LOGO_BYTES as u64 {
+            continue;
+        }
         let len = meta.len();
         let mtime = meta.modified().ok();
-        if watcher.loaded_custom && watcher.file_len == len && watcher.modified == mtime {
+        if watcher.loaded_custom
+            && watcher.resolved == candidate
+            && watcher.file_len == len
+            && watcher.modified == mtime
+        {
             return;
         }
         if let Ok(bytes) = std::fs::read(&path)
@@ -127,6 +161,7 @@ pub fn sync_custom_logo(raw_filename: &str) {
                 art.custom_logo_rev = art.custom_logo_rev.wrapping_add(1);
             }
             watcher.loaded_custom = true;
+            watcher.resolved = candidate.to_string();
             watcher.file_len = len;
             watcher.modified = mtime;
             return;
@@ -140,6 +175,7 @@ pub fn sync_custom_logo(raw_filename: &str) {
         watcher.loaded_custom = false;
         watcher.file_len = 0;
         watcher.modified = None;
+        watcher.resolved.clear();
     }
 }
 #[derive(Clone, Copy, Default)]
@@ -511,14 +547,14 @@ impl Art {
             self.source_media as usize
         }
     }
-    fn uses_canvas(&self) -> bool {
-        radio_on(self.flags) && self.cover && self.canvas_ready && self.canvas_id != 0
+    fn uses_canvas(&self, allow_cover: bool) -> bool {
+        radio_on(self.flags) && allow_cover && self.cover && self.canvas_ready && self.canvas_id != 0
     }
-    fn image_key(&self) -> u64 {
+    fn image_key(&self, allow_cover: bool) -> u64 {
         if !radio_on(self.flags) {
             return LOGO_KEYS[0];
         }
-        if self.cover {
+        if allow_cover && self.cover {
             COVER_KEY
         } else {
             LOGO_KEYS[self.logo_kind()]
@@ -679,11 +715,21 @@ unsafe fn sync_cover(o: &Overlay, art: &mut Art) {
         ) != 0;
     }
 }
-unsafe fn paint_art(o: &Overlay, art: &Art, x: f32, y: f32, w: f32, h: f32) -> bool {
-    if art.uses_canvas() {
+unsafe fn paint_art(
+    o: &Overlay,
+    art: &Art,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    allow_cover: bool,
+) -> bool {
+    if art.uses_canvas(allow_cover) {
         unsafe { (o.canvas_draw)(o.ctx, art.canvas_id, x, y, w, h, 1., 1., 1., 1.) != 0 }
     } else {
-        unsafe { (o.image_draw_memory)(o.ctx, art.image_key(), x, y, w, h, 1., 1., 1., 1., 0) != 0 }
+        unsafe {
+            (o.image_draw_memory)(o.ctx, art.image_key(allow_cover), x, y, w, h, 1., 1., 1., 1., 0) != 0
+        }
     }
 }
 unsafe fn load_logo(o: &Overlay, art: &mut Art, kind: usize) {
@@ -761,7 +807,7 @@ pub fn draw_art(o: &Overlay, x: f32, y: f32, w: f32, h: f32) -> bool {
         let kind = art.logo_kind();
         load_logo(o, &mut art, kind);
         sync_cover(o, &mut art);
-        paint_art(o, &art, x, y, w, h)
+        paint_art(o, &art, x, y, w, h, true)
     }
 }
 
@@ -806,6 +852,10 @@ pub extern "C" fn draw(o: &Overlay) {
         if !any_visible {
             return;
         }
+        let allow_cover = cover_on_wheel(
+            WHEEL_COVER_MODE.load(Ordering::Relaxed),
+            art.custom_logo.is_some(),
+        );
         unsafe {
             let kind = art.logo_kind();
             load_logo(o, &mut art, kind);
@@ -830,6 +880,7 @@ pub extern "C" fn draw(o: &Overlay) {
                     r.y * o.height,
                     r.w * o.width,
                     r.h * o.height,
+                    allow_cover,
                 );
                 (o.pop_clip)(o.ctx);
             }
@@ -865,27 +916,33 @@ mod tests {
             flags: on,
             tiles: [None, None],
         };
-        assert_eq!(art.image_key(), COVER_KEY);
-        assert!(art.uses_canvas());
+        assert_eq!(art.image_key(true), COVER_KEY);
+        assert!(art.uses_canvas(true));
         for flags in [on & !POWERED, on & !SELECTED, on & !VALID, 0] {
             art.flags = flags;
-            assert_eq!(art.image_key(), LOGO_KEYS[0]);
-            assert!(!art.uses_canvas());
+            assert_eq!(art.image_key(true), LOGO_KEYS[0]);
+            assert!(!art.uses_canvas(true));
         }
         // Power-on restores an unchanged cover without needing a new revision.
         art.flags = on;
-        assert_eq!(art.image_key(), COVER_KEY);
-        assert!(art.uses_canvas());
+        assert_eq!(art.image_key(true), COVER_KEY);
+        assert!(art.uses_canvas(true));
+        // wheel_cover=0 keeps the station logo on the wheel while the card still has its cover.
+        assert_eq!(art.image_key(false), LOGO_KEYS[0]);
+        assert!(!art.uses_canvas(false));
+        assert!(!cover_on_wheel(0, false) && !cover_on_wheel(0, true));
+        assert!(cover_on_wheel(1, false) && !cover_on_wheel(1, true));
+        assert!(cover_on_wheel(2, false) && cover_on_wheel(2, true));
         art.cover = false;
-        assert_eq!(art.image_key(), LOGO_KEYS[0]);
-        assert!(!art.uses_canvas());
+        assert_eq!(art.image_key(true), LOGO_KEYS[0]);
+        assert!(!art.uses_canvas(true));
         for source in 1..=3 {
             art.source_media = source;
-            assert_eq!(art.image_key(), LOGO_KEYS[source as usize]);
+            assert_eq!(art.image_key(true), LOGO_KEYS[source as usize]);
         }
         art.flags = on & !POWERED;
         art.source_media = 1;
-        assert_eq!(art.image_key(), LOGO_KEYS[0]);
+        assert_eq!(art.image_key(true), LOGO_KEYS[0]);
     }
     fn word(at: usize, v: usize) {
         put(at, &(v as u64).to_le_bytes());
@@ -1082,5 +1139,13 @@ mod tests {
         assert!(looks_like_logo_image(b"RIFF\x00\x00\x00\x00WEBP"));
         assert!(!looks_like_logo_image(b"not an image"));
         assert!(!looks_like_logo_image(&[]));
+    }
+
+    #[test]
+    fn logo_falls_back_to_generated_first_song_cover() {
+        assert_eq!(logo_candidates("logo.png"), vec!["logo.png", AUTO_LOGO_FILE]);
+        assert_eq!(logo_candidates(AUTO_LOGO_FILE), vec![AUTO_LOGO_FILE]);
+        assert!(logo_candidates("").is_empty());
+        assert!(logo_candidates("../logo.png").is_empty());
     }
 }

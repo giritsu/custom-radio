@@ -4,6 +4,9 @@
 #include "../src/platform/base.hpp"
 #include "../src/platform/media_lrc.hpp"
 #include "../src/platform/media_mpris.hpp"
+#include "../src/spotify_selection.hpp"
+
+#include <gdk-pixbuf/gdk-pixbuf.h>
 
 #include <algorithm>
 #include <atomic>
@@ -135,9 +138,30 @@ void media_identity_test()
     CHECK(fm::platform::media_player_kind(1, "org.mpris.MediaPlayer2.chromium.instance1", apple) == 0);
     CHECK(fm::platform::media_player_kind(3, "org.mpris.MediaPlayer2.chromium.instance1", spotify) == 0);
     CHECK(fm::platform::media_player_kind(1, "org.mpris.MediaPlayer2.cider", apple) == 0);
+
+    // Media app (#113): any other MPRIS player or browser tab, never the three with their own source.
+    fm::platform::MediaTrack other;
+    CHECK(fm::platform::media_player_kind(4, "org.mpris.MediaPlayer2.vlc", other) == 1);
+    CHECK(fm::platform::media_player_kind(4, "org.mpris.MediaPlayer2.chromium.instance1", other) == 1);
+    CHECK(fm::platform::media_player_kind(4, "org.mpris.MediaPlayer2.spotify", spotify) == 0);
+    CHECK(fm::platform::media_player_kind(4, "org.mpris.MediaPlayer2.tidal-hifi", tidal) == 0);
+    CHECK(fm::platform::media_target_name(4) == "Media app");
+
+    // The selection word carries a 3-bit target so the fourth app fits; it never launches for Media app.
+    fm::SpotifySelection selection;
+    const uint32_t media_word = selection.select(4);
+    CHECK(fm::SpotifySelection::target(media_word) == 4);
+    CHECK(fm::SpotifySelection::player(media_word) == "auto");
+    CHECK(!fm::SpotifySelection::launch(media_word));
+    CHECK(!fm::SpotifySelection::should_launch(media_word, true, false));
+    const uint32_t spotify_word = selection.select(1);
+    CHECK(fm::SpotifySelection::target(spotify_word) == 1);
+    CHECK(fm::SpotifySelection::player(spotify_word) == "auto");
+    CHECK(fm::SpotifySelection::launch(spotify_word));
+    CHECK(spotify_word != media_word);
 }
 
-void cover_test()
+void cover_test(const fs::path& root)
 {
     // Valid 1x1 RGBA PNG, decoded entirely in memory.
     static const uint8_t encoded[] = {
@@ -154,6 +178,81 @@ void cover_test()
     CHECK(until([&] { image = covers.tick("one-pixel", {}, bytes); return image != nullptr; }));
     CHECK(image && image->w == 192 && image->h == 192 && image->rgba.size() == 192 * 192 * 4);
     covers.stop();
+
+    // A letterboxed picture (YouTube thumbnail: bars above and below) cuts to the middle
+    // square of the picture area (#171): rows 0 and 3 are red bars, rows 1 and 2 are green.
+    GdkPixbuf* pixbuf = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, 4, 4);
+    CHECK(pixbuf != nullptr);
+    if (pixbuf) {
+        guchar* pixels = gdk_pixbuf_get_pixels(pixbuf);
+        const int stride = gdk_pixbuf_get_rowstride(pixbuf);
+        for (int y = 0; y < 4; ++y)
+            for (int x = 0; x < 4; ++x) {
+                guchar* pixel = pixels + y * stride + x * 4;
+                const bool bar = y == 0 || y == 3;
+                pixel[0] = bar ? 255 : 0;
+                pixel[1] = bar ? 0 : 255;
+                pixel[2] = 0;
+                pixel[3] = 255;
+            }
+        gchar* png = nullptr;
+        gsize png_size = 0;
+        GError* error = nullptr;
+        const bool saved = gdk_pixbuf_save_to_bufferv(pixbuf, &png, &png_size, "png", nullptr, nullptr, &error);
+        if (error) g_error_free(error);
+        g_object_unref(pixbuf);
+        CHECK(saved && png && png_size > 0);
+        if (saved && png) {
+            {
+                std::ofstream cover_file(root / "cover.png", std::ios::binary | std::ios::trunc);
+                cover_file.write(png, static_cast<std::streamsize>(png_size));
+                CHECK(cover_file.good());
+            }
+            // A cached YouTube thumbnail (cache/covers/<id>.jpg) needs no network for this test.
+            fs::create_directories(root / "covers");
+            {
+                std::ofstream cached_file(root / "covers" / "ABCDEFGHIJK.jpg", std::ios::binary | std::ios::trunc);
+                cached_file.write(png, static_cast<std::streamsize>(png_size));
+                CHECK(cached_file.good());
+            }
+            const std::vector<uint8_t> picture(reinterpret_cast<const uint8_t*>(png),
+                                               reinterpret_cast<const uint8_t*>(png) + png_size);
+            g_free(png);
+            std::vector<uint8_t> square;
+            CHECK(fm::cover_square(picture, 2, 0.5f, square));
+            CHECK(square.size() == 2 * 2 * 4);
+            for (size_t pixel = 0; pixel + 3 < square.size(); pixel += 4) {
+                CHECK(square[pixel] == 0 && square[pixel + 1] == 255 && square[pixel + 2] == 0 && square[pixel + 3] == 255);
+            }
+            const auto jpeg = fm::encode_square_jpeg(square, 2);
+            CHECK(jpeg.size() > 3 && jpeg[0] == 0xFF && jpeg[1] == 0xD8 && jpeg[2] == 0xFF);
+            // The generated station logo comes from the first song's folder picture.
+            const fs::path song = root / "song.mp3";
+            std::ofstream(song, std::ios::binary) << "not audio";
+            std::vector<uint8_t> from_song;
+            CHECK(fm::song_cover_square(fm::platform::path_text(song), 2, true, from_song));
+            CHECK(from_song.size() == 2 * 2 * 4);
+            CHECK(from_song != square);   // the whole cover (tall = 1), not the letterbox crop
+        }
+    }
+
+    // A YouTube song with no picture of its own uses its video's cached thumbnail, cropped to the
+    // picture area (tall = 0.75): the center is green, never the red letterbox bars (#171).
+    fm::CoverArt thumbs;
+    thumbs.set_covers_dir(fm::platform::path_text(root / "covers"));
+    thumbs.start(nullptr);
+    std::shared_ptr<const fm::CoverImage> thumb;
+    CHECK(until([&] {
+        bool ready = false;
+        thumb = thumbs.tick("yt-thumb", {}, {}, "YT song", &ready, "ABCDEFGHIJK");
+        return ready;
+    }));
+    CHECK(thumb && thumb->w == 192 && thumb->h == 192 && thumb->rgba.size() == 192 * 192 * 4);
+    if (thumb && thumb->rgba.size() == 192 * 192 * 4) {
+        const size_t center = (96 * 192 + 96) * 4;
+        CHECK(thumb->rgba[center] == 0 && thumb->rgba[center + 1] == 255);
+    }
+    thumbs.stop();
 }
 
 int main(int argc, char** argv)
@@ -164,7 +263,7 @@ int main(int argc, char** argv)
     bridge_test(root);
     lyrics_test(root);
     media_identity_test();
-    cover_test();
+    cover_test(root);
     fs::remove_all(root);
     if (!failures) std::cout << "native media tests passed\n";
     return failures ? 1 : 0;

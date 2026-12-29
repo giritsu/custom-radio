@@ -1,5 +1,6 @@
 mod audio;
 mod backend;
+mod double_tap;
 mod entry;
 mod input;
 mod menu;
@@ -35,7 +36,7 @@ use std::{
     sync::Mutex,
 };
 
-const MOD_INFO: &[u8] = br#"{"name":"Custom Radio","author":"kunaiss & giritsu","version":"1.9.4","description":"GTA VI Custom Radio Station, ported natively to PengVIn: local music, custom covers, shuffle/repeat, in-car/world radio. F2 opens the full native Settings screen. Uses ffmpeg for local music decoding."}"#;
+const MOD_INFO: &[u8] = br#"{"name":"Custom Radio","author":"kunaiss & giritsu","version":"2.1.0","description":"GTA VI Custom Radio Station, ported natively to PengVIn: local music, custom covers, shuffle/repeat, in-car/world radio. F2 opens the full native Settings screen. Uses ffmpeg for local music decoding."}"#;
 #[used]
 #[unsafe(link_section = ".pengvin.mod")]
 static MOD_METADATA: [u8; MOD_INFO.len()] = {
@@ -354,12 +355,14 @@ fn sync_appearance(playback: &backend::PlaybackInfo) {
         metadata::set_station_name(station);
     }
     wheel::sync_custom_logo(cstr_field(&playback.custom_logo));
+    wheel::set_wheel_cover_mode(playback.wheel_cover);
 }
 
 fn process_input(
     s: &Services,
     runtime: usize,
     flags: u32,
+    source: Option<&RadioSource>,
 ) -> (backend::Info, backend::PlaybackInfo) {
     let before = backend::menu_header(runtime);
     let mut snapshot = input::sample(s, menu::wants_text(before.typing));
@@ -380,6 +383,14 @@ fn process_input(
     let info = backend::info(runtime);
     let playback = backend::playback(runtime);
     sync_appearance(&playback);
+    double_tap::tick(
+        s,
+        &snapshot,
+        flags,
+        source,
+        after_toggle.active,
+        playback.double_tap != 0,
+    );
     let header = menu::update(
         runtime,
         &info,
@@ -412,7 +423,7 @@ pub(crate) fn tick(_frame: u32, _dt: f64, player: bool) {
     entry::set_logging(backend::logging_enabled());
     if !player || s.script_thread() == 0 {
         backend::publish(c.backend, &State::new());
-        let (info, playback) = process_input(s, c.backend, observed_flags(s));
+        let (info, playback) = process_input(s, c.backend, observed_flags(s), None);
         world_mix::sync_playback(c.backend as *mut c_void, &playback);
         wheel::publish(c.backend as *mut _, Some(&info), 0);
         metadata::publish(Some(info), 0);
@@ -423,14 +434,14 @@ pub(crate) fn tick(_frame: u32, _dt: f64, player: bool) {
     meta::set_settings(unsafe { radio_adapter_settings(c.backend as *mut _) } as usize);
     let Some(state) = sample(s, c, source) else {
         backend::publish(c.backend, &State::new());
-        let (info, playback) = process_input(s, c.backend, observed_flags(s));
+        let (info, playback) = process_input(s, c.backend, observed_flags(s), None);
         world_mix::sync_playback(c.backend as *mut c_void, &playback);
         wheel::publish(c.backend as *mut _, Some(&info), 0);
         metadata::publish(Some(info), 0);
         return;
     };
     backend::publish(c.backend, &state);
-    let (info, playback) = process_input(s, c.backend, state.flags);
+    let (info, playback) = process_input(s, c.backend, state.flags, Some(&source));
     world_mix::sync_playback(c.backend as *mut c_void, &playback);
     if let Some(ped) = s.native(c.ped, &[]) {
         let on_foot = source.no_radio_vehicle != 0
@@ -446,6 +457,7 @@ pub(crate) fn shutdown() {
     let _life = LIFETIME.write().unwrap_or_else(|error| error.into_inner());
     let services_ref = services::get();
     world_mix::shutdown();
+    double_tap::reset();
     HOOK_GATE.store(0, std::sync::atomic::Ordering::Release);
     if let Some(s) = services_ref {
         menu::release(s);

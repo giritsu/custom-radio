@@ -14,6 +14,7 @@
 #include "youtube.hpp"
 #include "plex.hpp"
 #include "subsonic.hpp"
+#include "server_music.hpp"
 #include "spotify.hpp"
 #include "spotify_capture.hpp"
 #include <algorithm>
@@ -25,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -79,6 +81,58 @@ std::string opaque_id(const char* prefix, const std::string& value)
     for (unsigned char ch : value) { hash ^= ch; hash *= 1099511628211ull; }
     return prefix + std::to_string(hash);
 }
+// An internet radio stream line from streams.txt: "Name=https://..." (Name is optional).
+std::string stream_url(const std::string& text)
+{
+    size_t at = text.find("http://");
+    const size_t secure = text.find("https://");
+    if (at == std::string::npos || (secure != std::string::npos && secure < at)) at = secure;
+    if (at == std::string::npos) return {};
+    std::string url = text.substr(at);
+    while (!url.empty() && (url.back() == ' ' || url.back() == '\t' || url.back() == '\r')) url.pop_back();
+    if (url.size() > 2048) return {};
+    for (const char ch : url) {
+        const unsigned char byte = static_cast<unsigned char>(ch);
+        if (byte <= 32 || ch == '"' || ch == '\'' || ch == '<' || ch == '>' || ch == '\\') return {};
+    }
+    const size_t scheme = url.find("://");
+    if (scheme == std::string::npos || scheme + 3 >= url.size()) return {};
+    return url;
+}
+
+std::vector<fm::Station> load_streams(const std::filesystem::path& path)
+{
+    std::vector<fm::Station> out;
+    std::string text;
+    if (!menu::read_file(path, text)) {
+        log_line("custom-radio: could not read streams.txt");
+        return out;
+    }
+    std::unordered_set<std::string> seen;
+    unsigned line_number = 0;
+    for_each_config_line(text, [&](const std::string& raw) {
+        ++line_number;
+        const std::string line = trim_config(line_number == 1 && raw.rfind("\xef\xbb\xbf", 0) == 0 ? raw.substr(3) : raw);
+        if (line.empty() || line[0] == '#' || line[0] == ';') return;
+        const std::string url = stream_url(line);
+        if (url.empty()) {
+            log_line("custom-radio: invalid stream URL on streams.txt line %u", line_number);
+            return;
+        }
+        if (!seen.insert(url).second) return;
+        const size_t h = line.find("http");
+        std::string name = h != std::string::npos ? trim_config(line.substr(0, h)) : std::string();
+        if (!name.empty() && name.back() == '=') name = trim_config(name.substr(0, name.size() - 1));
+        if (name.empty()) name = "Live Radio " + std::to_string(out.size() + 1);
+        fm::Station station;
+        station.name = platform::widen(name);
+        station.url = url;
+        station.live_ffmpeg = true;
+        out.push_back(std::move(station));
+    });
+    return out;
+}
+
 std::string normalized_server(std::string value)
 {
     while (!value.empty() && value.back() == '/') value.pop_back();
@@ -221,6 +275,7 @@ struct Runtime {
     unsigned cached_np_seq = ~0u;
     NowPlaying cached_np{};
     std::string cached_np_key;
+    std::string cached_np_youtube;
     enum class SlotKind : uint8_t {
         none = 0,
         local,
@@ -230,6 +285,8 @@ struct Runtime {
         youtube,
         plex,
         subsonic,
+        media_app,
+        stream,
     };
     int cached_source_station = -2;
     bool cached_source_visible = false;
@@ -290,8 +347,16 @@ struct Runtime {
     bool menu_open = false;
     float dialogue_gain = 1.0f;
     uint64_t dialogue_at = 0;
+    // #171: without logo.png the station's picture comes from the first song's cover.
+    std::atomic<bool> logo_quit{false};
+    std::atomic<bool> logo_busy{false};
+    std::atomic<bool> logo_done{false};
+    bool logo_youtube_tried = false;
+    std::thread logo_worker;
 
     ~Runtime();
+    void try_logo_from_local(const std::vector<std::wstring>& files);
+    void try_logo_from_youtube(const std::string& video_id);
     void init(std::string config_error);
     explicit Runtime(const std::filesystem::path& folder, const sr_output& out,
                       const platform::AudioOps& sound, const NativeBlock& block);
@@ -307,6 +372,8 @@ struct Runtime {
             case SlotKind::spotify: return g_cfg.spotify && (!g_cfg.hide_uninstalled || streaming_app_installed(1));
             case SlotKind::apple: return g_cfg.apple_music;
             case SlotKind::tidal: return g_cfg.tidal && (!g_cfg.hide_uninstalled || streaming_app_installed(3));
+            case SlotKind::media_app: return g_cfg.media_app;
+            case SlotKind::stream: return true;
             case SlotKind::youtube: return g_cfg.youtube;
             case SlotKind::plex: return g_cfg.plex;
             case SlotKind::subsonic: return g_cfg.subsonic;
@@ -771,6 +838,8 @@ Runtime::Runtime(const std::filesystem::path& folder, const sr_output& out,
 Runtime::~Runtime()
 {
     stopping = true;
+    logo_quit.store(true);
+    if (logo_worker.joinable()) logo_worker.join();
     remember_position(true);
     music.stop();
     if (menu) menu->close(menu->begin_tick(platform::ticks()));
@@ -859,6 +928,126 @@ void Runtime::remember(int index, bool request)
     save_state();
 }
 
+// #171: a Custom station without a logo.png gets the cover of its first song that has one
+// (saved as logo-from-songs.jpg in the data folder, picked up by the wheel's logo watcher).
+void Runtime::try_logo_from_local(const std::vector<std::wstring>& files)
+{
+    bool expected = false;
+    if (!logo_busy.compare_exchange_strong(expected, true)) return;
+    struct Busy {
+        std::atomic<bool>& flag;
+        ~Busy() { flag.store(false); }
+    } busy{logo_busy};
+    if (logo_done.load(std::memory_order_acquire)) return;
+    if (g_cfg.custom_logo.empty()) return;   // blank: the user picked the built-in artwork
+    std::error_code ec;
+    const auto out = data / "logo-from-songs.jpg";
+    if (std::filesystem::is_regular_file(out, ec)) {
+        logo_done.store(true, std::memory_order_release);
+        return;
+    }
+    const auto user = data / g_cfg.custom_logo;
+    if (std::filesystem::is_regular_file(user, ec) && std::filesystem::file_size(user, ec) > 0 && !ec) {
+        logo_done.store(true, std::memory_order_release);
+        return;
+    }
+    if (files.empty()) return;
+    const size_t limit = std::min<size_t>(files.size(), 64);
+    for (size_t i = 0; i < limit; ++i) {
+        std::vector<std::uint8_t> rgba;
+        if (!fm::song_cover_square(files[i], 256, true, rgba)) continue;
+        const auto jpeg = fm::encode_square_jpeg(rgba, 256);
+        if (jpeg.empty()) return;   // build without GdkPixbuf: no image encoding
+        const auto part = platform::path(platform::path_text(out) + L".part");
+        bool written = false;
+        {
+            std::ofstream stream{part, std::ios::binary | std::ios::trunc};
+            stream.write(reinterpret_cast<const char*>(jpeg.data()),
+                         static_cast<std::streamsize>(jpeg.size()));
+            written = stream.good();
+        }
+        if (!written) {
+            std::filesystem::remove(part, ec);
+            return;
+        }
+        std::filesystem::rename(part, out, ec);
+        if (ec) {
+            std::filesystem::remove(part, ec);
+            return;
+        }
+        log_line("Custom Radio: station logo from the first song's cover (logo-from-songs.jpg)");
+        logo_done.store(true, std::memory_order_release);
+        return;
+    }
+}
+
+// #171 for YouTube sources: the first song's video picture (hqdefault.jpg, cropped to the cover
+// between its bars) becomes the station's logo-from-songs.jpg. Downloaded on a thread of its own.
+void Runtime::try_logo_from_youtube(const std::string& video_id)
+{
+    if (video_id.size() != 11 ||
+        video_id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") != std::string::npos)
+        return;
+    if (logo_done.load(std::memory_order_acquire) || logo_youtube_tried) return;
+    if (g_cfg.custom_logo.empty()) return;
+    std::error_code ec;
+    const auto out = data / "logo-from-songs.jpg";
+    if (std::filesystem::is_regular_file(out, ec)) {
+        logo_done.store(true, std::memory_order_release);
+        return;
+    }
+    const auto user = data / g_cfg.custom_logo;
+    if (std::filesystem::is_regular_file(user, ec) && std::filesystem::file_size(user, ec) > 0 && !ec) {
+        logo_done.store(true, std::memory_order_release);
+        return;
+    }
+    bool expected = false;
+    if (!logo_busy.compare_exchange_strong(expected, true)) return;
+    logo_youtube_tried = true;
+    if (logo_worker.joinable()) logo_worker.join();
+    logo_worker = std::thread([this, video_id] {
+        struct Busy {
+            std::atomic<bool>& flag;
+            ~Busy() { flag.store(false); }
+        } busy{logo_busy};
+        server::Get get;
+        get.url = "https://i.ytimg.com/vi/" + video_id + "/hqdefault.jpg";
+        get.agent = L"GTA6CustomRadio/2.1.0";
+        get.receive_ms = 8000;
+        get.follow_redirects = true;
+        get.quit = &logo_quit;
+        std::string body;
+        const unsigned long status = server::http_get(get, &body);
+        if (status != 200 || body.empty() || logo_quit.load()) return;
+        std::vector<std::uint8_t> rgba;
+        const std::vector<std::uint8_t> picture(body.begin(), body.end());
+        if (!fm::cover_square(picture, 256, 0.75f, rgba)) return;
+        const auto jpeg = fm::encode_square_jpeg(rgba, 256);
+        if (jpeg.empty()) return;
+        std::error_code ec;
+        const auto out = data / "logo-from-songs.jpg";
+        const auto part = platform::path(platform::path_text(out) + L".part");
+        bool written = false;
+        {
+            std::ofstream stream{part, std::ios::binary | std::ios::trunc};
+            stream.write(reinterpret_cast<const char*>(jpeg.data()),
+                         static_cast<std::streamsize>(jpeg.size()));
+            written = stream.good();
+        }
+        if (!written) {
+            std::filesystem::remove(part, ec);
+            return;
+        }
+        std::filesystem::rename(part, out, ec);
+        if (ec) {
+            std::filesystem::remove(part, ec);
+            return;
+        }
+        log_line("Custom Radio: station logo from the first YouTube song's picture (logo-from-songs.jpg)");
+        logo_done.store(true, std::memory_order_release);
+    });
+}
+
 void Runtime::build_sources()
 {
     const auto youtube_txt = data / "youtube.txt";
@@ -885,23 +1074,25 @@ void Runtime::build_sources()
     const std::wstring local = platform::path_text(links_sources().music_path());
     const std::wstring data_root = platform::path_text(data);
     std::vector<std::wstring> files = music.scan(local);
-    stations.push_back({L"Local Music", "", false, 0});
+    stations.push_back({L"Local Music", "", false, false, 0});
     ids[0] = "local";
     slot_kinds[0] = SlotKind::local;
     auto add_app = [&](const wchar_t* name, int media) {
         if (!has_room()) return;
-        stations.push_back({name, "", false, media});
+        stations.push_back({name, "", false, false, media});
         const size_t slot = stations.size() - 1;
-        ids[slot] = media == 1 ? "spotify" : media == 2 ? "apple" : "tidal";
-        slot_kinds[slot] = media == 1 ? SlotKind::spotify : media == 2 ? SlotKind::apple : SlotKind::tidal;
+        ids[slot] = media == 1 ? "spotify" : media == 2 ? "apple" : media == 4 ? "media_app" : "tidal";
+        slot_kinds[slot] = media == 1 ? SlotKind::spotify : media == 2 ? SlotKind::apple
+                         : media == 4 ? SlotKind::media_app : SlotKind::tidal;
     };
     const bool spotify = g_cfg.spotify && (!g_cfg.hide_uninstalled || streaming_app_installed(1));
     const bool tidal = g_cfg.tidal && (!g_cfg.hide_uninstalled || streaming_app_installed(3));
-    // Register all three media app slots up front so toggling them live in the F2
+    // Register all media app slots up front so toggling them live in the F2
     // menu works immediately without requiring a game restart; sync_sources() hides off slots.
     add_app(L"Spotify", 1);
     add_app(L"Apple Music", 2);
     add_app(L"TIDAL", 3);
+    add_app(L"Media app", 4);
     startup_links = links_sources().load_links();
     startup_youtube_urls.clear();
     for (auto station : startup_links) {
@@ -959,6 +1150,19 @@ void Runtime::build_sources()
             slot_kinds[slot] = SlotKind::subsonic;
         }
     }
+    create_if_missing(data / "streams.txt",
+        "# Live radio streams: one Name=https://... URL per line.\n"
+        "# AAC and HLS (m3u8) are supported. Restart the game after editing.\n");
+    for (auto& station : load_streams(data / "streams.txt")) {
+        if (!has_room()) {
+            log_line("custom-radio: source limit reached; remaining live streams were not added");
+            break;
+        }
+        const size_t slot = stations.size();
+        ids[slot] = opaque_id("stream:", station.url);
+        slot_kinds[slot] = SlotKind::stream;
+        stations.push_back(std::move(station));
+    }
     level_start(&log_line, data_root, {g_cfg.level_songs, g_cfg.level_target, g_cfg.level_album}, files);
     auto slot_enabled = [&](int idx) -> bool {
         if (idx < 0 || idx >= static_cast<int>(stations.size())) return false;
@@ -995,7 +1199,9 @@ void Runtime::build_sources()
             }
         }
     }
+    try_logo_from_local(files);
     music.start(local, [this](auto paths) {
+        try_logo_from_local(paths);
         level_add_files(paths);
         g_engine.set_files(std::move(paths));
     });
@@ -1023,7 +1229,7 @@ void Runtime::build_sources()
     preferences.apple_player = g_cfg.apple_music_player;
     preferences.apple_launch = g_cfg.apple_music_launch;
     preferences.tidal_launch = g_cfg.tidal_launch;
-    spotify_set_available(spotify, g_cfg.apple_music, tidal);
+    spotify_set_available(spotify, g_cfg.apple_music, tidal, g_cfg.media_app);
     spotify_start(&log_line, preferences);
     spotcap_set_boost_db(g_cfg.spotify_boost);
     spotcap_set_apple_boost_db(g_cfg.apple_music_boost);
@@ -1091,7 +1297,7 @@ void Runtime::sync_sources(bool bootstrap_providers)
     const bool want_spotify = g_cfg.spotify && (!g_cfg.hide_uninstalled || streaming_app_installed(1));
     const bool want_apple = g_cfg.apple_music;
     const bool want_tidal = g_cfg.tidal && (!g_cfg.hide_uninstalled || streaming_app_installed(3));
-    spotify_set_available(want_spotify, want_apple, want_tidal);
+    spotify_set_available(want_spotify, want_apple, want_tidal, g_cfg.media_app);
     const int before = g_engine.station_index();
     const int total = std::min<int>(static_cast<int>(g_engine.station_count()), static_cast<int>(slot_kinds.size()));
     for (int index = 0; index < total; ++index) {
@@ -1156,6 +1362,9 @@ void Runtime::accept_lists()
             log_line("custom-radio: remember position: starts on the song you were on, at %u:%02u",
                      static_cast<unsigned>(resume_pos) / 60, static_cast<unsigned>(resume_pos) % 60);
         }
+        if (item.kind == List::youtube && !item.tracks.empty() &&
+            menu::youtube_identity(item.url).rfind("https://youtu", 0) == 0)
+            try_logo_from_youtube(item.tracks.front().id);
         tracks[item.slot] = item.tracks;
         g_engine.set_tracks(item.slot, std::move(item.tracks));
         if (!item.id.empty()) {
@@ -1308,6 +1517,20 @@ void Runtime::publish(const sr_state& state)
         cached_np = g_engine.now_playing();
         cached_np_key = std::to_string(title_seq) + ":" + cached_np.title;
         cached_np_seq = title_seq;
+        cached_np_youtube.clear();
+        int song_station = -1;
+        std::wstring song_id;
+        double song_pos = 0.0;
+        if (g_engine.now_song(song_station, song_id, song_pos) && song_station >= 0 &&
+            song_station < static_cast<int>(ids.size()) && ids[song_station].rfind("yt:", 0) == 0) {
+            try {
+                const std::string id = platform::narrow(song_id);
+                if (id.size() == 11 &&
+                    id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") == std::string::npos)
+                    cached_np_youtube = id;
+            } catch (const std::range_error&) {
+            }
+        }
     }
     double pos_s = 0.0, len_s = 0.0;
     g_engine.now_timing(pos_s, len_s);
@@ -1344,6 +1567,7 @@ void Runtime::publish(const sr_state& state)
         if (id == "spotify") source_media = 1;
         else if (id == "apple") source_media = 2;
         else if (id == "tidal") source_media = 3;
+        else if (id == "media_app") source_media = 4;
     }
     info.source_media = source_media;
     playback.position = std::max(0.0, pos_s);
@@ -1398,9 +1622,13 @@ void Runtime::publish(const sr_state& state)
     playback.world_share = std::clamp(g_cfg.world_share, 0, 100);
     playback.car_share = g_cfg.car_share < 0 ? -1 : std::clamp(g_cfg.car_share, 0, 100);
     playback.place_share = g_cfg.place_share < 0 ? -1 : std::clamp(g_cfg.place_share, 0, 100);
+    playback.place_music = g_cfg.place_music ? 1u : 0u;
+    playback.wheel_cover = static_cast<uint32_t>(std::clamp(g_cfg.wheel_cover, 0, 2));
+    playback.double_tap = g_cfg.double_tap_custom ? 1u : 0u;
+    copy_text(playback.place_keep, g_cfg.place_keep);
     if (g_cfg.cover_art) {
         bool cover_ready = false;
-        auto next_cover = artwork.tick(cached_np_key, cached_np.file, cached_np.art, cached_np.title, &cover_ready);
+        auto next_cover = artwork.tick(cached_np_key, cached_np.file, cached_np.art, cached_np.title, &cover_ready, cached_np_youtube);
         if (cover_ready) {
             if (!next_cover || (next_cover->encoded.empty() && next_cover->rgba.empty())) {
                 cover.reset();
@@ -1505,6 +1733,7 @@ void Runtime::init(std::string config_error)
     station_name_synced = true;
     custom_logo_synced = true;
     build_sources();
+    artwork.set_covers_dir(platform::path_text(data / "cache" / "covers"));
     artwork.start(&log_line);
     lyrics.start(&log_line, platform::path_text(data));
     resolve_game_audio_natives();

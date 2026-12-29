@@ -52,7 +52,7 @@ target_link_libraries(native_media PUBLIC CURL::libcurl PkgConfig::DBUS PkgConfi
 
 add_executable(native_media_tests media_test.cpp $<TARGET_OBJECTS:native_media>)
 target_compile_features(native_media_tests PRIVATE cxx_std_20)
-target_link_libraries(native_media_tests PRIVATE native_media)
+target_link_libraries(native_media_tests PRIVATE native_media native_providers)
 add_test(NAME native_media COMMAND native_media_tests "${CMAKE_CURRENT_BINARY_DIR}/media-fixture")
 
 add_executable(native_game_audio_hook_tests game_audio.cpp ../src/platform/game_audio.cpp)

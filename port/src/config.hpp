@@ -26,6 +26,7 @@ struct Config {
     bool mute_game_radio = true;
     bool shuffle = true;
     bool remember_position = false;
+    bool double_tap_custom = true;   // double-tap D-pad Right in a vehicle: radio on and tuned to Custom (#117)
     int repeat_count = 1;
     bool radio_clock = true;
     int volume = 90;
@@ -66,6 +67,7 @@ struct Config {
     int lyrics_offset_ms = 0;
     std::string lyrics_font;
     bool cover_art = true;
+    int wheel_cover = 1;   // song cover on the radio wheel: 0 off, 1 stations without a logo, 2 every station
     bool wheel_volume = true;
     bool show_controls = true;
     int button_names = 0;
@@ -108,6 +110,7 @@ struct Config {
     bool apple_music_launch = true;
     bool tidal = true;
     bool tidal_launch = true;
+    bool media_app = false;   // "Media app" source: any other MPRIS player or browser tab
     bool plex = true;
     bool subsonic = true;
     bool hide_uninstalled = true;
@@ -123,6 +126,8 @@ struct Config {
     std::string world_genre = "any";
     int world_share = 10;
     int car_share = -1, place_share = -1;
+    bool place_music = true;         // clubs, bars and shops with fixed music can play Custom
+    std::string place_keep;          // station hashes (hex) that stay in places all the same
 
     bool operator==(const Config&) const = default;
 };

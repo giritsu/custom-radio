@@ -50,7 +50,8 @@ This is a native Linux PengVIn port of [GTA6 Custom Radio](https://github.com/ku
   You can point the symlink at any existing library, for example `~/Music`. If `music` is already a directory, move its contents or replace it with the symlink.
 - Supported extensions: `.mp3`, `.flac`, `.wav`, `.ogg`, `.mp4`, `.m4a`, `.aac`, `.wma`. Subfolders are scanned recursively (up to 8 levels, up to 100,000 files) and changes are picked up while playing (about two seconds after copying/removing files).
 - The F2 menu has **Music sources → Local Files** actions to open the folder, rescan, browse songs and remove songs (removed songs are moved to `music/removed-music/`).
-- Cover art is read from the track's embedded tags, or from `cover.jpg/jpeg/png`, `folder.jpg/jpeg/png`, `front.jpg/png`, `albumart.jpg` or `albumartsmall.jpg` in the track's folder.
+- Cover art is read from the track's embedded tags, or from `cover.jpg/jpeg/png`, `folder.jpg/jpeg/png`, `front.jpg/png`, `albumart.jpg` or `albumartsmall.jpg` in the track's folder. YouTube songs without a picture of their own use their video thumbnail.
+- Without a `logo.png` in the mod data folder, the radio wheel's station logo is made from the first song's cover (local folder/embedded picture, or the first YouTube song's picture) and kept as `logo-from-songs.jpg`. Put your own `logo.png` (or another file name in `custom_logo`) to override it.
 
 ### YouTube / YouTube Music / SoundCloud links
 
@@ -69,9 +70,16 @@ This is a native Linux PengVIn port of [GTA6 Custom Radio](https://github.com/ku
 - Requirements for these sources: `ffmpeg` and `curl` on `PATH`, plus `network = true` in `mod.toml`. On first use the mod downloads `yt-dlp` and Deno into `mods/.pengvin/data/custom-radio/tools/`; playback downloads are cached under `cache/` (default limit 2048 MiB, configurable under **Music sources → YouTube cache size**).
 - If a link shows `Checking` or fails, check the log at `~/.local/share/PengVIn/mods/.pengvin/logs/custom-radio.log` for lines beginning with `youtube:` and ensure the log contains `host program helper connected` and `youtube: N song(s) in ...`.
 
+### Internet radio streams (`streams.txt`)
+
+- Edit `~/.local/share/PengVIn/mods/.pengvin/data/custom-radio/streams.txt`. Put one stream per line as `Name=https://...` (the name is optional); blank lines and lines starting with `#` or `;` are ignored. Restart the game after changing it.
+- AAC, HLS (`.m3u8`) and MP3/ICY streams are played live through `ffmpeg` (required on `PATH`). Each stream becomes its own source on the Custom station.
+
 ### Streaming apps, Plex and Subsonic
 
-- **Spotify / Apple Music / TIDAL** are enabled under **F2 → Music sources** (`spotify`, `apple_music`, `tidal`). Start the matching desktop player first; the mod reads its song metadata and cover through the system media integration (MPRIS/PipeWire) and can launch the app when selected if **Open ... if closed** is enabled. While a source is active and before a song cover is available, the radio wheel shows that source's logo; radio off or the default Custom source shows the Custom Radio logo.
+- **Spotify / Apple Music / TIDAL / Media app** are enabled under **F2 → Music sources** (`spotify`, `apple_music`, `tidal`, `media_app`). Start the matching desktop player first; the mod reads its song metadata and cover through the system media integration (MPRIS/PipeWire) and can launch the app when selected if **Open ... if closed** is enabled. **Media app** plays any other MPRIS player or browser tab (e.g. VLC, a music player, a web player) — pick the music in that app. While a source is active and before a song cover is available, the radio wheel shows that source's logo; radio off or the default Custom source shows the Custom Radio logo.
+- **Song cover on the wheel** (`wheel_cover` under **Wheel & appearance**): `0` station logo only, `1` stations without their own logo (default), `2` every station.
+- **World radios**: with `world_genre=any`, `world_share` (or `car_share` / `place_share`) sets the chance that traffic cars and places pick Custom. `place_music=1` also lets clubs, bars and shops with one fixed station play Custom while no mission runs; a place keeps its station for the session, and hashes listed in `place_keep` stay untouched. **Double-tap Right** (`double_tap_custom`) tunes the radio to Custom when you double-tap D-pad Right in a vehicle; it acts only after sitting in the same car for two seconds and while the radio isn't retuning.
 - **Plex**: fill in `mods/.pengvin/data/custom-radio/plex.txt` (`server=`, `token=`, optional `cache_mb=`) and put `*` for every playlist, `library` for the whole library, or one playlist name per line. Keep the token private. Restart the game after changing it.
 - **Subsonic / Navidrome / Gonic**: fill in `mods/.pengvin/data/custom-radio/subsonic.ini` (`server=`, `username=`, `password=`, then `library=`, `shuffle=`, `playlist=`, `max_bitrate=`, `cache_mb=`). Use an `https://` address outside your home network and keep the file private. Restart the game after changing it.
 - Plex and Subsonic keep their own download caches under `mods/.pengvin/data/custom-radio/cache/` and work through the same host network helper (`network = true`).

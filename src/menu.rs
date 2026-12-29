@@ -2183,7 +2183,7 @@ fn paint_queue<F: Fn(HitRect) -> bool>(
 
     if view.filtered_tracks.is_empty() {
         let msg = if view.tracks_header.flags & TRACKS_MEDIA_APP != 0 {
-            "Streaming app active (Spotify / Apple Music / TIDAL)"
+            "Streaming app active (Spotify / Apple Music / TIDAL / Media app)"
         } else if view.tracks_header.flags & TRACKS_STREAM != 0 {
             "Live radio stream active"
         } else if view.tracks_header.flags & TRACKS_LOADING != 0 {

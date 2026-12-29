@@ -60,7 +60,7 @@ std::vector<fm::Station> Sources::load_links(bool* loaded) const
         if (url.empty() || !seen.insert(youtube_key(url)).second) return;
         std::string name = h ? trim_config(line.substr(0, h)) : std::string{};
         if (!name.empty() && name.back() == '=') name = trim_config(name.substr(0, name.size() - 1));
-        result.push_back({platform::widen(name), url, true, 0});
+        result.push_back({platform::widen(name), url, true, false, 0});
     });
     return result;
 }

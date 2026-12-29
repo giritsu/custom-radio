@@ -288,9 +288,9 @@ bool Menu::show_field(const Field &f, Tier tier) const {
     auto get = [&](const char *name) -> const std::string & { return setting(*field(name)); };
     if (f.key == "spotify_auto_car" || f.key == "spotify_keep_pause" || f.key == "spotify_exit_y")
         return get("spotify") == "1" && audio_path() != AudioPath::game && upper(get("mode")) == "WHEEL";
-    if (f.key == "world_genre" || f.key == "world_share" || f.key == "music_boost") {
+    if (f.key == "world_genre" || f.key == "world_share" || f.key == "place_music" || f.key == "music_boost") {
         if (audio_path() != AudioPath::game) return false;
-        if (f.key == "world_share") return upper(get("world_genre")) == "ANY";
+        if (f.key == "world_share" || f.key == "place_music") return upper(get("world_genre")) == "ANY";
     }
     if (f.key == "level_target" || f.key == "level_mode") return get("level_songs") == "1";
     if (f.key == "spotify_player" || f.key == "spotify_launch" || f.key == "spotify_boost") {

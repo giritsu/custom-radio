@@ -37,7 +37,7 @@ struct SpotifyState {
 void spotify_start(LogFn log, const SpotifyConfig& cfg);
 void spotify_stop();
 void spotify_window_closed(); // ask the controller or helper to release its mixer leases
-void spotify_set_available(bool spotify, bool apple, bool tidal);
+void spotify_set_available(bool spotify, bool apple, bool tidal, bool media_app = false);
 // Is the streaming app installed on this PC? (1 = Spotify, 3 = TIDAL.) The menu and startup use
 // this to hide a source that can never play. Tests swap in a stub with set_app_installed_probe.
 bool streaming_app_installed(int target);
@@ -48,7 +48,8 @@ void spotify_set_apple_preferences(const std::string& player, bool launch);
 
 // Called by the engine while a music source is Custom's source.
 // Which app is Custom's source: 0 = none (the last one is paused, volume restored), 1 = Spotify,
-// 2 = Apple Music (app or music.apple.com), 3 = TIDAL (app or listen.tidal.com).
+// 2 = Apple Music (app or music.apple.com), 3 = TIDAL (app or listen.tidal.com),
+// 4 = Media app (any other MPRIS player or browser tab).
 void spotify_set_active(int target);
 void spotify_set_playing(bool playing);   // pause / resume with the game, radio, car
 void spotify_next();

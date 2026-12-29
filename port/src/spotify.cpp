@@ -269,15 +269,26 @@ void run()
             poll_at = now + 500;
             std::string app_player, web_player, old_player = player;
             MediaTrack app_track, web_track;
+            bool app_playing = false;
             try {
                 for (const std::string& name : bus->players()) {
                     MediaTrack candidate;
                     // App identity needs no metadata. Read once anyway: web identity and capabilities need it.
                     try { candidate = bus->read(name); } catch (...) { continue; }
                     const int kind = platform::media_player_kind(target, name, candidate);
-                    if (kind == 1 && app_player.empty() && preferred != "browser") {
-                        app_player = name;
-                        app_track = std::move(candidate);
+                    if (kind == 1 && preferred != "browser") {
+                        if (target == 4) {
+                            // The Media app source plays whichever other app/browser is playing now.
+                            const bool playing = candidate.status == "Playing";
+                            if (app_player.empty() || (playing && !app_playing)) {
+                                app_player = name;
+                                app_track = std::move(candidate);
+                                app_playing = playing;
+                            }
+                        } else if (app_player.empty()) {
+                            app_player = name;
+                            app_track = std::move(candidate);
+                        }
                     } else if (kind == 2 && web_player.empty()) {
                         web_player = name;
                         web_track = std::move(candidate);
@@ -518,11 +529,11 @@ bool (*g_app_installed_probe)(int) = nullptr;
 
 } // namespace
 
-void spotify_set_available(bool spotify, bool apple, bool tidal)
+void spotify_set_available(bool spotify, bool apple, bool tidal, bool media_app)
 {
     {
         std::lock_guard lock(g_service_mu);
-        g_available = spotify || apple || tidal;
+        g_available = spotify || apple || tidal || media_app;
         g_capture = g_available;
     }
     g_service_cv.notify_one();
