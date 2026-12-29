@@ -1097,6 +1097,7 @@ struct PcmState {
     pid_t ffmpeg = -1, ytdlp = -1;
     pid_t ffmpeg_group = -1, ytdlp_group = -1;
     int fd = -1, err_fd = -1;      // output and ffmpeg stderr pipes
+    bool ffmpeg_host = false;
     bool ytdlp_host = false;
     bool told = false;             // already reported why there is no sound
     bool ffmpeg_reaped = false;
@@ -1292,6 +1293,31 @@ bool PcmProcess::start(const std::string& input, double start_seconds, bool is_p
         ffmpeg.insert(ffmpeg.end(), {"-ss", seconds});
     }
     ffmpeg.insert(ffmpeg.end(), {"-i", is_page ? "pipe:0" : input, "-vn", "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1"});
+    if (live && !is_page && platform::host_programs_available()) {
+        // The game runs in a network-isolated namespace: a live stream must be fetched by the
+        // host's network-capable program helper, not by a direct child of the game process.
+        close(output[0]); close(output[1]);
+        close(error_pipe[0]); close(error_pipe[1]);
+        const int error = platform::start_host_program(ffmpeg, -1, 0, true, hosted);
+        if (error != 0) {
+            static std::atomic<int> told{0};
+            if (told++ < 3) L("youtube: couldn't start ffmpeg through the host helper (error %d)", error);
+            return false;
+        }
+        if (hosted.output < 0 || hosted.errors < 0) {
+            platform::close_started(hosted);
+            return false;
+        }
+        state->ffmpeg_host = true;
+        state->fd = hosted.output;
+        state->err_fd = hosted.errors;
+        const int flags = fcntl(state->err_fd, F_GETFL, 0);
+        if (flags >= 0) fcntl(state->err_fd, F_SETFL, flags | O_NONBLOCK);
+        state_ = state.release();
+        started_ms_ = platform::ticks();
+        has_sound_ = false;
+        return true;
+    }
     state->ffmpeg = spawn_process(ffmpeg, is_page ? input_pipe[0] : -1, output[1], error_pipe[1], background);
     state->ffmpeg_group = state->ffmpeg;
     close(output[1]);
@@ -1362,6 +1388,8 @@ bool PcmProcess::ready_stream(size_t frames)
     if (ioctl(state->fd, FIONREAD, &available) != 0 ||
         available >= static_cast<int>(std::min<size_t>(frames, 1u << 20) * 4) || reap_ffmpeg(state))
         return true;
+    pollfd pfd{state->fd, POLLIN, 0};
+    if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) return true;
     if (platform::ticks() - started_ms_ > 60000) {
         L("custom-radio: live stream produced no audio for a minute, reconnecting");
         stop();
@@ -1432,7 +1460,12 @@ void PcmProcess::stop()
     if (!state) return;
     state_ = nullptr;
     state->stop.store(true, std::memory_order_release);
-    if (state->ffmpeg > 0) terminate(state->ffmpeg, state->ffmpeg_group);
+    if (state->ffmpeg_host) {
+        // The host helper owns and reaps the live ffmpeg; closing its pipes ends it.
+        state->ffmpeg = -1;
+    } else if (state->ffmpeg > 0) {
+        terminate(state->ffmpeg, state->ffmpeg_group);
+    }
     if (state->ytdlp_host) {
         // The hosted yt-dlp belongs to PengVIn's helper, which reaps it after the
         // output pipes close. Signalling its bare PID could hit an unrelated process.

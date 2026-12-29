@@ -194,6 +194,7 @@ struct Candidate {
     float distance = 0;
     float score = 0;
     float gain = 0;
+    int station = -1;
 };
 
 float distance(Vec3 a, Vec3 b)
@@ -369,7 +370,8 @@ public:
         if (source) {
             out.valid = out.selected = out.powered = 1;
             out.interior = 0;
-            out.station_index = source->car ? static_cast<std::uint32_t>(std::max(0, lastVehicleStation)) : 0u;
+            out.station_index = source->car ? static_cast<std::uint32_t>(std::max(0, lastVehicleStation))
+                                            : static_cast<std::uint32_t>(std::max(0, source->station));
             out.entity_lo = source->entity.lo;
             out.entity_hi = source->entity.hi;
             out.x = source->position.x;
@@ -507,6 +509,7 @@ private:
 
     Entity worldEntity{};
     Vec3 worldPosition{};
+    int worldStation = -1;
     float worldVolume = 1.0f;
     bool worldTarget = false;
     unsigned worldOffTicks = 0;
@@ -737,6 +740,7 @@ private:
         } else if (receiver.ours && receiver.powered) {
             worldOffTicks = 0;
             worldWheelGrace = 0;
+            if (receiver.station >= 0) worldStation = receiver.station;
             Vec3 position{};
             if (nativeCoords(b, worldEntity, position)) worldPosition = position;
             worldVolume = worldLoudness(b, worldEntity);
@@ -765,6 +769,7 @@ private:
         const float gain = distanceGain(d, false) * worldVolume;
         if (gain > 0) {
             result = {true, false, worldEntity, worldPosition, d, d / sourceRange(false), gain};
+            result.station = receiver.station >= 0 ? receiver.station : worldStation;
         }
         return result;
     }
@@ -789,6 +794,8 @@ private:
             const float score = d / sourceRange(false);
             if (!best.present || score < best.score) {
                 best = {true, false, entity, position, d, score, gain};
+                best.station = receiver.station;
+                worldStation = receiver.station;
                 worldVolume = worldLoudness(b, entity);
             }
         }
