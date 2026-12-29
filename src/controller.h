@@ -37,7 +37,7 @@ void radio_controller_destroy(void*);
 // Live clone addresses for the host's station-settings hook; zero before registration.
 std::uint64_t radio_controller_station(void*);
 std::uint64_t radio_controller_settings(void*);
-void radio_controller_set_stations(void*, const std::uint32_t* hashes, std::size_t count);
+void radio_controller_set_stations(void*, const std::uint32_t* hashes, const std::uint8_t* visible, std::size_t count);
 std::size_t radio_controller_station_count(void*);
 void radio_controller_station_entry(void*, std::size_t index, std::uint32_t* hash,
                                     std::uint64_t* station, std::uint64_t* settings);

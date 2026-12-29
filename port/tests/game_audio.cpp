@@ -255,6 +255,17 @@ int main()
     game_audio_stats(&replaced, &missed);
     check(replaced == 1 && missed == 0, "stats report one replaced packet");
 
+    unsigned parked_depth = 0;
+    check(game_feed_begin_parked(&parked_depth) && parked_depth > 0, "parked speaker takes the ring cursor");
+    std::vector<float> parked_pcm(2048 * 2, 0.0f);
+    const size_t parked_frames = game_feed_read_parked(parked_pcm.data(), 2048);
+    check(parked_frames > 0, "parked speaker reads buffered music");
+    bool parked_sound = false;
+    for (size_t i = 0; i < parked_frames * 2; ++i)
+        if (std::fabs(parked_pcm[i]) > 0.01f) parked_sound = true;
+    check(parked_sound, "parked speech output is not silence");
+    game_feed_end_parked(true);
+
     game_audio_uninstall();
     check(!game_audio_installed(), "uninstall clears installed state");
     std::uint64_t restored_enqueue = 0, restored_dequeue = 0;

@@ -48,6 +48,10 @@ void MenuHost::setup_actions()
         const bool xbox_names = xbox >= 0 ? xbox == 1 : options_.xbox_prompts && options_.xbox_prompts();
         return fm::pad_name(parse_pad(value), xbox_names);
     };
+    actions_.stations = [this] { return options_.stations ? options_.stations() : std::vector<menu::StationInfo>{}; };
+    actions_.station_groups = [this] { return options_.station_groups ? options_.station_groups() : std::vector<std::string>{}; };
+    actions_.station_set = options_.station_set;
+    actions_.stations_folder = options_.stations_folder;
 }
 
 Tick MenuHost::begin_tick(std::uint64_t now_ms)

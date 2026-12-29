@@ -35,6 +35,7 @@ pub const SPEAKER: u32 = 2048;
 // Rust-side only: a non-radio quick-select wheel or paused game overlay is up, so the
 // gameplay HUD (now playing card, song bar, lyrics) must not paint over it. C++ ignores it.
 pub const HUD_BLOCKED: u32 = 4096;
+pub const CALL: u32 = 8192;
 // UI power follows the selected game receiver, not Spotify's transport status.
 pub fn radio_on(flags: u32) -> bool {
     flags & (VALID | SELECTED | POWERED) == VALID | SELECTED | POWERED
@@ -214,8 +215,16 @@ pub struct PlaybackInfo {
     pub lyric: [u8; 1024],
     pub custom_logo: [u8; 128],
     pub extra_count: u32,
-    pub extra_hashes: [u32; 8],
-    pub extra_names: [[u8; 64]; 8],
+    pub extra_hashes: [u32; 16],
+    pub extra_names: [[u8; 64]; 16],
+    pub double_tap_hash: u32,
+    pub double_tap_index: u32,
+    pub show_custom: u32,
+    pub separate_stations: u32,
+    pub extra_objects: [u64; 16],
+    pub extra_world_modes: [u32; 16],
+    pub extra_world_shares: [i32; 16],
+    pub extra_world_ready: [u32; 16],
 }
 impl Default for PlaybackInfo {
     fn default() -> Self {
@@ -262,8 +271,16 @@ impl Default for PlaybackInfo {
             lyric: [0; 1024],
             custom_logo: [0; 128],
             extra_count: 0,
-            extra_hashes: [0; 8],
-            extra_names: [[0; 64]; 8],
+            extra_hashes: [0; 16],
+            extra_names: [[0; 64]; 16],
+            double_tap_hash: 0,
+            double_tap_index: 0,
+            show_custom: 1,
+            separate_stations: 0,
+            extra_objects: [0; 16],
+            extra_world_modes: [1; 16],
+            extra_world_shares: [-1; 16],
+            extra_world_ready: [0; 16],
         }
     }
 }

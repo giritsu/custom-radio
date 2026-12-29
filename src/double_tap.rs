@@ -17,7 +17,6 @@ use std::{
 };
 
 const XI_DPAD_RIGHT: u16 = 0x0008;
-const CUSTOM_HASH: u64 = 0xF60CF1EA;
 const DOUBLE_TAP_MS: u64 = 350;
 const SEATED_MS: u64 = 2000;
 const SAFE_MS: u64 = 400;
@@ -197,6 +196,8 @@ pub fn tick(
     source: Option<&RadioSource>,
     menu_open: bool,
     enabled: bool,
+    target_hash: u64,
+    target_index: u32,
 ) {
     // The controller only sets `kind` for world sources heard from outside (car/speaker); while
     // sitting in a radio-equipped car it exposes the car entity with kind 0, even when Custom is
@@ -209,7 +210,10 @@ pub fn tick(
             && (src.lo | src.hi) != 0)
             .then_some((src.lo, src.hi))
     });
-    let on_custom = source.is_some_and(|src| src.selected != 0 && src.powered != 0);
+    let on_target = source.is_some_and(|src| {
+        src.selected != 0 && src.powered != 0 && src.station_index == target_index
+    });
+    let enabled = enabled && target_hash != 0;
     let pending_now = MACHINE.with(|machine| machine.borrow().pending());
     let retuning = if pending_now {
         let (hash, _) = resolve(s);
@@ -233,7 +237,7 @@ pub fn tick(
             paused: flags & PAUSED != 0,
             menu_open,
             wheel: flags & (WHEEL | HUD_BLOCKED) != 0,
-            on_custom,
+            on_custom: on_target,
             retuning,
             vehicle,
         })
@@ -250,10 +254,10 @@ pub fn tick(
             }
             return;
         }
-        match s.native(tune_hash, &[lo, hi, CUSTOM_HASH, 1, 0]) {
+        match s.native(tune_hash, &[lo, hi, target_hash, 1, 0]) {
             Some(result) => {
                 if (result[0] & 0xff) != 0 {
-                    log(s, "custom-radio: double-tap Right: radio on Custom (ok)");
+                    log(s, "custom-radio: double-tap Right: tune target requested (ok)");
                 } else {
                     log(s, "custom-radio: double-tap Right: the game said no");
                 }

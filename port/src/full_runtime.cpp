@@ -5,8 +5,10 @@
 #include "ad_break.hpp"
 #include "input_router.hpp"
 #include "parked_volume.hpp"
+#include "spotify_dialogue.hpp"
 #include "spotify_route.hpp"
 #include "vehicle_music.hpp"
+#include "stations.hpp"
 #include "cover_art.hpp"
 #include "game_audio.hpp"
 #include "lyrics.hpp"
@@ -29,6 +31,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -314,6 +317,7 @@ struct Runtime {
         subsonic,
         media_app,
         stream,
+        folder,
     };
     int cached_source_station = -2;
     bool cached_source_visible = false;
@@ -332,14 +336,38 @@ struct Runtime {
     std::array<SlotKind, RadioEngine::kMaxStations> slot_kinds{};
     std::array<bool, RadioEngine::kMaxStations> slot_removed{};
     std::vector<std::string> known_youtube;
+    struct StationMember {
+        std::string name;
+        std::string dir;
+        int engine_index = -1;
+        std::string logo_file;
+        int volume = -1;
+        int shuffle = -1;
+    };
     struct ExtraStation {
         std::uint32_t hash = 0;
         int engine_index = -1;
         std::string name;
+        int id = 0;
+        std::string dir, folder, logo_file, source;
+        bool is_group = false;
+        bool on_wheel = true;
+        int position = 0;
+        int volume = -1;
+        int shuffle = -1;
+        std::string world_genre;
+        int world_share = -1;
+        std::vector<StationMember> members;
+        int active_member = 0;
     };
     std::vector<ExtraStation> extra_stations;
-    std::array<float, 8> extra_lengths{};
+    std::array<float, 16> extra_lengths{};
     bool separate_stations = false;
+    bool show_custom_effective = true;
+    std::string station_prev_id, station_cur_id;
+    int current_wheel_station = 0, previous_wheel_station = 0;
+    bool parked_ring_active = false;
+    int parked_member_engine = -1;
     void* controller = nullptr;
     std::uint32_t current_custom_hash = 0xF60CF1EAu;
     std::uint32_t music_only_hash = 0;
@@ -395,6 +423,7 @@ struct Runtime {
     uint64_t door_checked = 0;
     float door_factor = 1.0f;
     float parked_distance_gain = 1.0f;
+    float parked_x = 0.0f, parked_y = 0.0f, parked_z = 0.0f;
     platform::MusicWatch music;
     CoverArt artwork;
     Lyrics lyrics;
@@ -404,6 +433,7 @@ struct Runtime {
     bool menu_open = false;
     float dialogue_gain = 1.0f;
     uint64_t dialogue_at = 0;
+    fm::SpotifyDialogue spotify_duck;
     // #171: without logo.png the station's picture comes from the first song's cover.
     std::atomic<bool> logo_quit{false};
     std::atomic<bool> logo_busy{false};
@@ -434,6 +464,7 @@ struct Runtime {
             case SlotKind::youtube: return g_cfg.youtube;
             case SlotKind::plex: return g_cfg.plex;
             case SlotKind::subsonic: return g_cfg.subsonic;
+            case SlotKind::folder: return true;
             case SlotKind::none: return false;
         }
         return false;
@@ -457,6 +488,19 @@ struct Runtime {
     void load_state();
     void save_state(const char* error = nullptr);
     void build_sources();
+    void prepare_stations(std::vector<fm::Station>& stations);
+    std::string prepare_station_logo(const std::filesystem::path& dir, const std::vector<std::wstring>& files,
+                                     int id, const std::string& name);
+    void apply_extra_station_settings();
+    int extra_wheel_for_engine(int engine_index) const;
+    int extra_target_engine(const ExtraStation& station) const;
+    bool change_station_source(bool next);
+    std::vector<menu::StationInfo> list_station_menu();
+    std::vector<std::string> list_station_groups();
+    std::string set_station_menu(const std::string& id, const std::string& key, const std::string& value);
+    ExtraStation* extra_for_wheel(std::uint32_t wheel);
+    const ExtraStation* extra_for_wheel(std::uint32_t wheel) const;
+    std::uint32_t double_tap_target_hash() const;
     void filters_youtube(std::filesystem::path file);
     void queue_youtube(const fm::Station& station, bool retry = false);
     void reconcile_youtube();
@@ -954,6 +998,8 @@ void Runtime::load_state()
             const double p = std::atof(val.c_str());
             resume_pos = std::isfinite(p) && p > 0.0 ? p : 0.0;
         }
+        else if (name == "station_previous") station_prev_id = val;
+        else if (name == "station_current") station_cur_id = val;
     });
 }
 
@@ -966,6 +1012,8 @@ void Runtime::save_state(const char*)
         std::snprintf(pos_buf, sizeof pos_buf, "%.1f", resume_pos);
         content += "resume_source=" + resume_source + "\nresume_song=" + resume_song + "\nresume_pos=" + pos_buf + "\n";
     }
+    if (!station_prev_id.empty()) content += "station_previous=" + station_prev_id + "\n";
+    if (!station_cur_id.empty()) content += "station_current=" + station_cur_id + "\n";
     content += "; GTA6 Custom Radio state\nlast_custom=" + std::to_string(last_custom ? 1 : 0) +
                "\ncustom_station=" + std::to_string(saved_index) + "\ncustom_source=" + saved_name + "\n";
     std::string old, error;
@@ -1119,6 +1167,8 @@ void Runtime::try_logo_from_youtube(const std::string& video_id)
     });
 }
 
+#include "stations_runtime.inc"
+
 void Runtime::build_sources()
 {
     const auto youtube_txt = data / "youtube.txt";
@@ -1145,12 +1195,19 @@ void Runtime::build_sources()
     const std::wstring local = platform::path_text(links_sources().music_path());
     const std::wstring data_root = platform::path_text(data);
     std::vector<std::wstring> files = music.scan(local);
-    stations.push_back({L"Local Music", "", false, false, 0});
+    {
+        fm::Station local_station;
+        local_station.name = L"Local Music";
+        stations.push_back(std::move(local_station));
+    }
     ids[0] = "local";
     slot_kinds[0] = SlotKind::local;
     auto add_app = [&](const wchar_t* name, int media) {
         if (!has_room()) return;
-        stations.push_back({name, "", false, false, media});
+        fm::Station app_station;
+        app_station.name = name;
+        app_station.media = media;
+        stations.push_back(std::move(app_station));
         const size_t slot = stations.size() - 1;
         ids[slot] = media == 1 ? "spotify" : media == 2 ? "apple" : media == 4 ? "media_app" : "tidal";
         slot_kinds[slot] = media == 1 ? SlotKind::spotify : media == 2 ? SlotKind::apple
@@ -1234,6 +1291,7 @@ void Runtime::build_sources()
         slot_kinds[slot] = SlotKind::stream;
         stations.push_back(std::move(station));
     }
+    prepare_stations(stations);
     level_start(&log_line, data_root, {g_cfg.level_songs, g_cfg.level_target, g_cfg.level_album}, files);
     auto slot_enabled = [&](int idx) -> bool {
         if (idx < 0 || idx >= static_cast<int>(stations.size())) return false;
@@ -1283,6 +1341,7 @@ void Runtime::build_sources()
                  static_cast<unsigned>(resume_pos) / 60, static_cast<unsigned>(resume_pos) % 60);
     }
     g_engine.start(&log_line, std::move(stations), std::move(files), g_cfg.shuffle, g_cfg.volume, start);
+    apply_extra_station_settings();
     g_engine.set_radio_clock(g_cfg.radio_clock);
     g_engine.set_repeat_count(g_cfg.repeat_count);
     g_engine.set_crossfade_ms(g_cfg.crossfade_ms);
@@ -1466,9 +1525,20 @@ void Runtime::publish(const sr_state& state)
     if (separate_stations && state_valid && custom_selected) {
         const std::uint32_t wheel = state.reserved;
         if (wheel != auto_car_wheel) auto_car_source = -1;
+        if (wheel != static_cast<std::uint32_t>(std::max(0, current_wheel_station))) {
+            if (current_wheel_station > 0) {
+                if (const ExtraStation* old = extra_for_wheel(static_cast<std::uint32_t>(current_wheel_station)))
+                    station_prev_id = std::to_string(old->id);
+                previous_wheel_station = current_wheel_station;
+            }
+            current_wheel_station = static_cast<int>(wheel);
+            const ExtraStation* ex = extra_for_wheel(wheel);
+            station_cur_id = ex ? std::to_string(ex->id) : std::string();
+            save_state();
+        }
         int target = 0;
         if (auto_car_source >= 0) target = auto_car_source;
-        else if (wheel > 0 && wheel <= extra_stations.size()) target = extra_stations[wheel - 1].engine_index;
+        else if (const ExtraStation* ex = extra_for_wheel(wheel)) target = extra_target_engine(*ex);
         if (target >= 0 && target < static_cast<int>(g_engine.station_count()) && !g_engine.station_off(target) &&
             g_engine.station_index() != target && g_engine.select_station(target)) {
             const SlotKind kind = slot_kinds[static_cast<size_t>(target)];
@@ -1479,7 +1549,13 @@ void Runtime::publish(const sr_state& state)
         }
     }
     const bool standalone_spotify = g_cfg.wheel_mode && !game_feed_active && g_cfg.spotify;
+    const bool wheel_spotify = g_cfg.wheel_mode && g_cfg.spotify;
     const bool spotify_source = spotify_source_active();
+    float frame_dt = 1.0f / 60.0f;
+    if (state.timestamp_ns > dialogue_at) {
+        frame_dt = std::clamp(static_cast<float>(state.timestamp_ns - dialogue_at) / 1e9f, 0.0f, 0.25f);
+    }
+    dialogue_at = state.timestamp_ns;
     const bool tap = y_tap_pending;
     y_tap_pending = false;
     bool parked_ok = false;
@@ -1514,7 +1590,7 @@ void Runtime::publish(const sr_state& state)
         } else {
             last_seated = false;
         }
-        const bool exit_allowed = standalone_spotify && g_cfg.spotify_exit_y && spotify_source;
+        const bool exit_allowed = wheel_spotify && g_cfg.spotify_exit_y && spotify_source;
         const bool eligible = exit_allowed && (seated ? custom_selected : custom_was_live);
         if (exit_allowed) {
             exit_gesture.update(platform::ticks(), tap, seated, new_car, eligible, g_cfg.spotify_double_tap);
@@ -1534,12 +1610,15 @@ void Runtime::publish(const sr_state& state)
                        vehicle.lo == parked_car_lo && vehicle.hi == parked_car_hi) {
                 parked_ok = true;
                 parked_distance_gain = 1.0f;
+                parked_x = state.source.x;
+                parked_y = state.source.y;
+                parked_z = state.source.z;
             }
         }
     } else if (exit_gesture.playing || exit_gesture.secondBy || exit_gesture.exitBy) {
         exit_gesture = {};
     }
-    const bool parked_spotify = standalone_spotify && spotify_source && !vehicle.seated;
+    const bool parked_spotify = wheel_spotify && spotify_source && !vehicle.seated;
     if (parked_spotify) {
         const float timer_gain = parking_timer.update(
             static_cast<std::uint32_t>(platform::ticks()), parked_ok,
@@ -1555,6 +1634,52 @@ void Runtime::publish(const sr_state& state)
     } else {
         parking_timer = {};
     }
+    bool ring_capture_ok = false;
+    if (parked_spotify && game_feed_active && spotify_source) {
+        const SpotifyState sp = spotify_state();
+        ring_capture_ok = sp.target == 1 && sp.found && sp.desktop_app && !spotcap_failed(1);
+    }
+    const bool want_parked_ring = parked_spotify && parked_ok && ring_capture_ok;
+    if (want_parked_ring) {
+        g_engine.request_media();
+        if (!parked_ring_active) {
+            unsigned depth = 0;
+            if (game_feed_begin_parked(&depth)) {
+                parked_ring_active = true;
+                g_engine.set_parked_speaker(true);
+                log_line("spotify: parked speaker active (%u frames buffered)", depth);
+            }
+        }
+    } else if (parked_ring_active) {
+        g_engine.set_parked_speaker(false);
+        parked_ring_active = false;
+        log_line("spotify: parked speaker handed back to the game");
+    }
+    // Spotify dialogue/call/cutscene lowering (direct, parked and captured Spotify alike).
+    const bool spotify_follow_dialogue = g_cfg.wheel_mode && spotify_source &&
+        (g_cfg.spotify_dialogue_volume < 100 || g_cfg.spotify_call_volume < 100 ||
+         g_cfg.spotify_cutscene_volume < 100) &&
+        (custom_selected || (parked_spotify && parked_ok));
+    const bool in_call = (state.flags & SR_CALL) != 0;
+    const bool in_scene = !in_call && (state.flags & SR_CINEMATIC) != 0;
+    const bool in_speech = !in_call && !in_scene && (state.flags & SR_DIALOGUE) != 0;
+    const fm::FadeTimes fade{g_cfg.spotify_fade_ms,
+        fm::hold_after(in_speech, g_cfg.spotify_hold_ms, g_cfg.speech_hold_ms),
+        g_cfg.spotify_recovery_ms, 10000};
+    const bool was_low = spotify_duck.low();
+    const int old_request = spotify_duck.requested;
+    const float spotify_speech_gain = spotify_duck.mix(spotify_follow_dialogue, frame_dt, [&] {
+        return fm::SpotifyDialogue::choose(in_call, in_scene, in_speech,
+            g_cfg.spotify_call_volume, g_cfg.spotify_cutscene_volume, g_cfg.spotify_dialogue_volume);
+    }, fade);
+    if (spotify_duck.requested >= 0 && spotify_duck.requested < 100 &&
+        (!was_low || (old_request >= 0 && old_request != spotify_duck.requested))) {
+        log_line("spotify: dialogue lowering volume (%s, %d%%)",
+                 in_call ? "call" : in_scene ? "cutscene" : "dialogue", spotify_duck.requested);
+    } else if (was_low && !spotify_duck.low()) {
+        log_line("spotify: dialogue normal volume");
+    }
+    g_engine.set_spotify_dialogue_gain(spotify_speech_gain);
     SpatialParams placement{};
     if (game_feed_active) {
         const uint64_t now_ms = platform::ticks();
@@ -1592,7 +1717,33 @@ void Runtime::publish(const sr_state& state)
                 log_line("Custom Radio: game-sound: Custom set to songs only (no ads or talk segments)");
             }
         }
-        g_engine.set_spatial(SpatialParams{});
+        if (parked_ring_active) {
+            const float dx = parked_x - state.listener.x;
+            const float dy = parked_y - state.listener.y;
+            const float dz = parked_z - state.listener.z;
+            const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+            const float range = std::max(5.0f, g_cfg.outside_range);
+            float rx = state.camera_right.x, ry = state.camera_right.y;
+            const float rl = std::sqrt(rx * rx + ry * ry);
+            if (rl > 0.001f) { rx /= rl; ry /= rl; } else { rx = 1.0f; ry = 0.0f; }
+            const float fx = -ry, fy = rx;
+            float behind = 0.0f;
+            const float len = std::sqrt(dx * dx + dy * dy);
+            if (len > 0.3f) {
+                const float vx = dx / len, vy = dy / len;
+                placement.pan = std::clamp((vx * fy - vy * fx) * std::clamp(len, 0.0f, 1.0f), -1.0f, 1.0f);
+                behind = std::max(0.0f, -(vx * fx + vy * fy));
+            }
+            placement.active = true;
+            placement.point = std::clamp(0.7f + d / 4.0f, 0.0f, 1.0f);
+            placement.device = 0.4f;
+            placement.muffle = std::min(1.0f, std::clamp(g_cfg.car_muffle, 0.0f, 1.0f) +
+                                        0.25f * behind + 0.25f * std::min(1.0f, d / range));
+            placement.room = d / (d + 4.0f);
+            g_engine.set_spatial(placement);
+        } else {
+            g_engine.set_spatial(SpatialParams{});
+        }
     } else {
         const bool exterior = (state.flags & (SR_INTERIOR | SR_HEADPHONES | SR_PORTABLE)) == 0;
         if (custom_selected && exterior && g_cfg.spatial_sound) {
@@ -1640,30 +1791,37 @@ void Runtime::publish(const sr_state& state)
     }
     game_audio_set_custom_playing(custom_here);
     if (was != custom_selected && saved_id.empty() && g_engine.station_index() >= 0) remember(g_engine.station_index());
+    const bool spotify_app = spotify_source;
     if (game_feed_active) {
         // The title's own radio mixer owns volume, speech ducking and spatialization.
-        g_engine.set_gain(1.0f);
-    } else {
-        // Own-player fallback: mirror the title's speech ducking from the SR_DIALOGUE
-        // flag (smooth attack, slower release).
-        const bool speaking = (state.flags & SR_DIALOGUE) != 0;
-        float dt = 1.0f / 60.0f;
-        if (state.timestamp_ns > dialogue_at) {
-            dt = std::clamp(static_cast<float>(state.timestamp_ns - dialogue_at) / 1e9f, 0.0f, 0.25f);
+        if (parked_ring_active) {
+            g_engine.set_gain(parked_ok
+                ? std::clamp(state.radio_volume, 0.0f, 1.0f) * parked_gain
+                : 0.0f);
+        } else if (parked_spotify && !ring_capture_ok) {
+            g_engine.set_gain(parked_ok
+                ? std::clamp(state.radio_volume, 0.0f, 1.0f) * parked_gain
+                : 0.0f);
+        } else {
+            g_engine.set_gain(1.0f);
         }
-        dialogue_at = state.timestamp_ns;
+    } else {
+        // Own-player fallback: mirror the title's speech ducking for local music from the
+        // SR_DIALOGUE flag (smooth attack, slower release). Spotify uses SpotifyDialogue instead.
+        const bool speaking = (state.flags & SR_DIALOGUE) != 0;
         const float target_duck = speaking ? 0.35f : 1.0f;
         const float duck_tau = target_duck < dialogue_gain ? 0.15f : 0.45f;
-        dialogue_gain += (target_duck - dialogue_gain) * (dt > 0.0f ? 1.0f - std::exp(-dt / duck_tau) : 1.0f);
+        dialogue_gain += (target_duck - dialogue_gain) * (frame_dt > 0.0f ? 1.0f - std::exp(-frame_dt / duck_tau) : 1.0f);
         dialogue_gain = std::clamp(dialogue_gain, 0.35f, 1.0f);
+        const float non_spotify_duck = spotify_app ? 1.0f : dialogue_gain;
         if (parked_spotify) {
             g_engine.set_gain(parked_ok
-                ? std::clamp(state.radio_volume, 0.0f, 1.0f) * dialogue_gain * parked_gain
+                ? std::clamp(state.radio_volume, 0.0f, 1.0f) * parked_gain * non_spotify_duck
                 : 0.0f);
         } else {
             g_engine.set_gain(custom_selected
                 ? std::clamp(state.receiver_volume, 0.0f, 1.0f) * std::clamp(state.radio_volume, 0.0f, 1.0f) *
-                      dialogue_gain
+                      non_spotify_duck
                 : 0.0f);
         }
     }
@@ -1753,9 +1911,12 @@ void Runtime::publish(const sr_state& state)
         station_name = g_cfg.station_name;
         station_name_synced = true;
     }
-    const bool logo_changed = !custom_logo_synced || custom_logo != g_cfg.custom_logo;
+    const ExtraStation* active_extra = (separate_stations && custom_selected)
+        ? extra_for_wheel(state.reserved) : nullptr;
+    const std::string wanted_logo = active_extra ? active_extra->logo_file : g_cfg.custom_logo;
+    const bool logo_changed = !custom_logo_synced || custom_logo != wanted_logo;
     if (logo_changed) {
-        custom_logo = g_cfg.custom_logo;
+        custom_logo = wanted_logo;
         custom_logo_synced = true;
     }
     const int current_engine_station = g_engine.station_index();
@@ -1773,6 +1934,7 @@ void Runtime::publish(const sr_state& state)
         else if (id == "tidal") source_media = 3;
         else if (id == "media_app") source_media = 4;
     }
+    if (active_extra && !active_extra->logo_file.empty()) source_media = 0;
     info.source_media = source_media;
     playback.position = std::max(0.0, pos_s);
     playback.duration = std::max(0.0, len_s);
@@ -1782,11 +1944,17 @@ void Runtime::publish(const sr_state& state)
     playback.source_index = current_station_visible
         ? static_cast<uint32_t>(std::max(0, g_engine.visible_pos(current_engine_station))) + 1u : 0u;
     playback.source_count = static_cast<uint32_t>(std::max(0, g_engine.visible_count()));
-    playback.extra_count = static_cast<uint32_t>(std::min<size_t>(extra_stations.size(), 8));
-    for (size_t i = 0; i < 8; ++i) {
+    playback.extra_count = static_cast<uint32_t>(std::min<size_t>(extra_stations.size(), 16));
+    for (size_t i = 0; i < 16; ++i) {
         if (i < extra_stations.size()) {
             playback.extra_hashes[i] = extra_stations[i].hash;
-            copy_text(playback.extra_names[i], extra_stations[i].name);
+            const auto& extra = extra_stations[i];
+            std::string display = extra.name;
+            if (extra.is_group && extra.members.size() > 1) {
+                const int at = std::clamp(extra.active_member, 0, static_cast<int>(extra.members.size()) - 1);
+                display += " (" + std::to_string(at + 1) + " of " + std::to_string(extra.members.size()) + ")";
+            }
+            copy_text(playback.extra_names[i], display);
         } else {
             playback.extra_hashes[i] = 0;
             copy_text(playback.extra_names[i], "");
@@ -1838,7 +2006,17 @@ void Runtime::publish(const sr_state& state)
     playback.place_share = g_cfg.place_share < 0 ? -1 : std::clamp(g_cfg.place_share, 0, 100);
     playback.place_music = g_cfg.place_music ? 1u : 0u;
     playback.wheel_cover = static_cast<uint32_t>(std::clamp(g_cfg.wheel_cover, 0, 2));
-    playback.double_tap = g_cfg.double_tap_custom ? 1u : 0u;
+    {
+        const std::uint32_t target_hash = double_tap_target_hash();
+        std::uint32_t target_index = 0;
+        for (size_t i = 0; i < extra_stations.size(); ++i)
+            if (extra_stations[i].hash == target_hash) { target_index = static_cast<std::uint32_t>(i) + 1; break; }
+        playback.double_tap = (g_cfg.double_tap_custom && target_hash) ? 1u : 0u;
+        playback.double_tap_hash = target_hash;
+        playback.double_tap_index = target_index;
+        playback.show_custom = show_custom_effective ? 1u : 0u;
+        playback.separate_stations = separate_stations ? 1u : 0u;
+    }
     playback.club_lights = (g_cfg.club_lights && game_feed_active) ? 1u : 0u;
     {
         bool app_source = false;
@@ -1849,6 +2027,45 @@ void Runtime::publish(const sr_state& state)
         }
         playback.app_source = app_source ? 1u : 0u;
         playback.app_yours = (app_source && custom_selected && running && !controls.user_paused()) ? 1u : 0u;
+    }
+    for (size_t i = 0; i < 16; ++i) {
+        playback.extra_objects[i] = 0;
+        playback.extra_world_modes[i] = 1;
+        playback.extra_world_shares[i] = -1;
+        playback.extra_world_ready[i] = 0;
+    }
+    for (size_t i = 0; i < extra_stations.size() && i < 16; ++i) {
+        const ExtraStation& ex = extra_stations[i];
+        if (controller) {
+            std::uint32_t entry_hash = 0;
+            std::uint64_t object = 0, settings = 0;
+            radio_controller_station_entry(controller, i + 1, &entry_hash, &object, &settings);
+            if (entry_hash == ex.hash) playback.extra_objects[i] = object;
+        }
+        auto mode_of = [](std::string genre) -> std::uint32_t {
+            for (char& ch : genre) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            genre = fm::stations::trim(genre);
+            if (genre.empty() || genre == "none" || genre == "off" || genre == "0") return 1;
+            if (genre == "any") return 2;
+            return 0;
+        };
+        const std::uint32_t mode = (!g_cfg.wheel_mode || !game_feed_active) ? 1u
+            : mode_of(ex.world_genre.empty() ? g_cfg.world_genre : ex.world_genre);
+        const int share = std::clamp(ex.world_share >= 0 ? ex.world_share : g_cfg.world_share, 0, 100);
+        playback.extra_world_modes[i] = mode;
+        playback.extra_world_shares[i] = share;
+        const int target = extra_target_engine(ex);
+        const bool same_engine = target >= 0 && target == current_engine_station &&
+                                 !g_engine.station_off(target);
+        bool app_kind = false;
+        if (target >= 0 && target < static_cast<int>(slot_kinds.size())) {
+            const SlotKind k = slot_kinds[static_cast<size_t>(target)];
+            app_kind = k == SlotKind::spotify || k == SlotKind::apple || k == SlotKind::tidal ||
+                       k == SlotKind::media_app;
+        }
+        const bool app_ok = !app_kind || (custom_selected && running && !controls.user_paused());
+        playback.extra_world_ready[i] = (separate_stations && ex.on_wheel && same_engine && app_ok &&
+                                         mode == 2 && share > 0) ? 1u : 0u;
     }
     copy_text(playback.place_keep, g_cfg.place_keep);
     if (g_cfg.cover_art) {
@@ -1885,42 +2102,27 @@ std::uint32_t Runtime::selected_custom_hash(std::uint32_t wheel_index) const
 {
     if (wheel_index > 0 && wheel_index <= extra_stations.size())
         return extra_stations[wheel_index - 1].hash;
+    if (!show_custom_effective && !extra_stations.empty()) return extra_stations.front().hash;
     return 0xF60CF1EAu;
 }
 
 void Runtime::sync_extra_stations()
 {
-    extra_stations.clear();
-    separate_stations = g_cfg.separate_stations;
+    show_custom_effective = g_cfg.show_custom || extra_stations.empty();
     std::vector<std::uint32_t> hashes;
+    std::vector<std::uint8_t> visible;
     hashes.push_back(0xF60CF1EAu);
+    visible.push_back(show_custom_effective ? 1 : 0);
     if (separate_stations) {
-        const size_t limit = std::min<size_t>(7, slot_kinds.size());
-        const int count = static_cast<int>(std::min<size_t>(g_engine.station_count(), slot_kinds.size()));
-        for (int i = 1; i < count && extra_stations.size() < limit; ++i) {
-            const SlotKind kind = slot_kinds[i];
-            if (kind == SlotKind::none || kind == SlotKind::local) continue;
-            if (slot_removed[i] || !slot_wanted(i) || g_engine.station_off(i)) continue;
-            const std::string name = platform::narrow(g_engine.station_name(i));
-            std::string key = ids[i];
-            if (key.empty()) {
-                key = (kind == SlotKind::plex ? "plex:" : kind == SlotKind::subsonic ? "subsonic:" : "source:") + name;
-            }
-            std::uint32_t hash = joaat_string("VIP_RADIO_CUSTOM" + key);
-            int salt = 0;
-            bool duplicate = hash == 0 || hash == 0xF60CF1EAu;
-            do {
-                duplicate = hash == 0 || hash == 0xF60CF1EAu;
-                for (const auto& extra : extra_stations) duplicate = duplicate || extra.hash == hash;
-                if (duplicate) hash = joaat_string("VIP_RADIO_CUSTOM#" + key + "#" + std::to_string(++salt));
-            } while (duplicate);
-            extra_stations.push_back({hash, i, name});
-            hashes.push_back(hash);
+        for (const auto& extra : extra_stations) {
+            hashes.push_back(extra.hash);
+            visible.push_back(1);
         }
     }
-    if (controller) radio_controller_set_stations(controller, hashes.data(), hashes.size());
+    if (controller)
+        radio_controller_set_stations(controller, hashes.data(), visible.data(), hashes.size());
     log_line("Custom Radio: stations on the radio wheel: %zu (separate stations %s)",
-             hashes.size(), separate_stations ? "on" : "off");
+             extra_stations.size() + (show_custom_effective ? 1u : 0u), separate_stations ? "on" : "off");
 }
 
 void Runtime::resolve_game_audio_natives()
@@ -2013,6 +2215,9 @@ bool Runtime::parked_car_in_range(float lx, float ly, float lz, float& gain)
     const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
     const float range = std::clamp(g_cfg.outside_range, 5.0f, 100.0f);
     if (distance >= range) return false;
+    parked_x = x;
+    parked_y = y;
+    parked_z = z;
     gain = fm::parked_spotify_gain(distance, range, g_cfg.outside_volume, false);
     return true;
 }
@@ -2120,6 +2325,11 @@ void Runtime::install_game_audio()
 {
     if (ad_break.active()) ad_break.cancel();
     g_engine.set_ad_hold(false);
+    if (parked_ring_active) {
+        g_engine.set_parked_speaker(false);
+        game_feed_end_parked(false);
+        parked_ring_active = false;
+    }
     track_lengths_last = custom_left_last = 0;
     last_custom_len = -1.0f;
     station_lengths_synced = false;
@@ -2200,6 +2410,12 @@ void Runtime::construct_menu()
         return !game_audio_installed() ? menu::AudioPath::fallback : game_feed_active ? menu::AudioPath::game : menu::AudioPath::compatibility;
     };
     menu_options.xbox_prompts = [this] { return xbox_prompts.load(std::memory_order_acquire); };
+    menu_options.stations = [this] { return list_station_menu(); };
+    menu_options.station_groups = [this] { return list_station_groups(); };
+    menu_options.station_set = [this](const std::string& id, const std::string& key, const std::string& value) {
+        return set_station_menu(id, key, value);
+    };
+    menu_options.stations_folder = [this] { return open_folder(data / "stations"); };
     menu = std::make_unique<MenuHost>(std::move(menu_options));
     controls = fm::input::ControlRouter(&menu->config());
     controls.set_game_volume(g_cfg.game_radio_volume);
@@ -2229,6 +2445,13 @@ void Runtime::apply(const menu::Field& field)
         field.key == "apple_music" || field.key == "tidal" || field.key == "plex" ||
         field.key == "subsonic" || field.key == "hide_uninstalled") sync_sources();
     if (field.key == "remember_position" && g_cfg.remember_position) remember_position(true);
+    if (field.key == "show_custom" || field.key == "separate_stations" || field.key == "double_tap_station" ||
+        field.key == "double_tap_custom") {
+        if (field.key == "separate_stations" && g_cfg.separate_stations != separate_stations)
+            log_line("Custom Radio: changing Multiple stations takes effect after a restart");
+        show_custom_effective = g_cfg.show_custom || extra_stations.empty();
+        sync_extra_stations();
+    }
     if (field.key == "logging") {
         g_logging_enabled.store(g_cfg.logging, std::memory_order_release);
         if (g_cfg.logging) log_line("custom-radio: debug logging enabled");
@@ -2250,6 +2473,12 @@ void Runtime::take_input(const input::Frame& frame, uint32_t flags)
     context.custom_selected = (flags & SR_SELECTED) != 0;
     context.custom_active = (flags & SR_POWERED) != 0;
     context.settings_open = was_menu_open || menu_open;
+    if (separate_stations) {
+        context.change_source = [](void* self, bool next) {
+            return static_cast<Runtime*>(self)->change_station_source(next);
+        };
+        context.source_context = this;
+    }
     const bool y_down = (frame.pad & XI_Y) != 0;
     const bool y_rise = y_down && (last_pad & XI_Y) == 0;
     last_pad = frame.pad;

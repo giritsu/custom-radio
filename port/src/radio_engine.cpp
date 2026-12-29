@@ -613,6 +613,10 @@ void RadioEngine::start(LogFn log, std::vector<Station> stations, std::vector<st
     if ((int)stations_.size() > kMaxStations) stations_.resize(kMaxStations);
     stations_.reserve(kMaxStations);
     for (auto& hidden : off_) hidden = false;
+    for (int i = 0; i < kMaxStations; ++i) {
+        station_volume_[i].store(i < (int)stations_.size() ? stations_[i].volume : -1, std::memory_order_relaxed);
+        station_shuffle_[i].store(i < (int)stations_.size() ? stations_[i].shuffle : -1, std::memory_order_relaxed);
+    }
     nst_.store((int)stations_.size(), std::memory_order_release);
     files_ = std::move(local_files);
     {
@@ -656,6 +660,8 @@ int RadioEngine::add_station(Station s)
         std::lock_guard<std::mutex> yl(yt_mu_);
         yt_[n].reset();
     }
+    station_volume_[n].store(s.volume, std::memory_order_relaxed);
+    station_shuffle_[n].store(s.shuffle, std::memory_order_relaxed);
     stations_.push_back(std::move(s));   // within the reserved room: nothing moves
     nst_.store(n + 1, std::memory_order_release);
     return n;
@@ -815,6 +821,12 @@ TrackListSnapshot RadioEngine::track_list(bool include_tracks) const
         }
         return snap;
     }
+    if (stations_[st].local_station) {
+        const auto tracks = build_local_tracks(local_list(st));
+        snap.total = static_cast<uint32_t>(tracks.size());
+        if (include_tracks) snap.tracks = tracks;
+        return snap;
+    }
     std::lock_guard<std::mutex> lk(files_mu_);
     snap.total = static_cast<uint32_t>(local_tracks_.size());
     if (include_tracks) snap.tracks = local_tracks_;
@@ -847,7 +859,22 @@ void RadioEngine::seek_by(int ms)
 }
 
 
-void RadioEngine::change_volume(int d) { volume_ = std::clamp(volume_.load() + d, 0, 100); }
+void RadioEngine::change_volume(int d)
+{
+    const int st = station_.load();
+    if (st >= 0 && st < count() && station_volume_[st].load(std::memory_order_relaxed) >= 0)
+        station_volume_[st] = std::clamp(station_volume_[st].load(std::memory_order_relaxed) + d, 0, 100);
+    else
+        volume_ = std::clamp(volume_.load() + d, 0, 100);
+}
+
+void RadioEngine::set_station_settings(int station, int volume, int shuffle)
+{
+    if (station < 0 || station >= kMaxStations) return;
+    station_volume_[station].store(volume < 0 ? -1 : std::clamp(volume, 0, 100), std::memory_order_relaxed);
+    station_shuffle_[station].store(shuffle < 0 ? -1 : (shuffle ? 1 : 0), std::memory_order_relaxed);
+    if (station == station_.load()) reshuffle_req_ = true;
+}
 
 std::wstring RadioEngine::station_name(int i) const
 {
@@ -894,6 +921,8 @@ void RadioEngine::worker()
     int src_gen = -1;
     int src_station = -1;
     unsigned cur_rate_ = 0;
+    bool parked_playing = false;
+    std::vector<float> parked_pcm;
 
     std::mt19937 rng((unsigned)platform::ticks());
     std::vector<size_t> order;
@@ -905,8 +934,9 @@ void RadioEngine::worker()
     std::wstring current_song;   // the open decoder's identity, even after its file is removed
     auto reshuffle = [&](bool try_resume = false) {
         const bool remote = stations_[order_station].youtube;
-        const bool shuffle = shuffle_.load();
-        order.resize(remote ? (tracks ? tracks->size() : 0) : files_.size());
+        const int shuffle = shuffle_for(order_station);
+        const auto& local = local_list(order_station);
+        order.resize(remote ? (tracks ? tracks->size() : 0) : local.size());
         for (size_t i = 0; i < order.size(); ++i) order[i] = i;
         if (shuffle) std::shuffle(order.begin(), order.end(), rng);
         order_pos = 0;
@@ -918,7 +948,7 @@ void RadioEngine::worker()
             if (resume_station_ == order_station && !resume_song_.empty()) {
                 for (size_t k = 0; k < order.size(); ++k) {
                     const std::wstring key = remote ? (tracks && order[k] < tracks->size() ? widen((*tracks)[order[k]].id) : std::wstring())
-                                                    : (order[k] < files_.size() ? files_[order[k]] : std::wstring());
+                                                    : (order[k] < local.size() ? local[order[k]] : std::wstring());
                     if (key == resume_song_) {
                         if (shuffle) std::swap(order[0], order[k]);
                         else order_pos = k;
@@ -964,7 +994,8 @@ void RadioEngine::worker()
         if (stations_[station].youtube) {
             return tracks && order[pos] < tracks->size() ? widen((*tracks)[order[pos]].id) : std::wstring();
         }
-        return order[pos] < files_.size() ? files_[order[pos]] : std::wstring();
+        const auto& local = local_list(station);
+        return order[pos] < local.size() ? local[order[pos]] : std::wstring();
     };
     std::vector<SourceMemo> memo;   // per source; grows as needed (sources can be added while running)
     auto memo_at = [&](int station) -> SourceMemo& {
@@ -1032,6 +1063,13 @@ void RadioEngine::worker()
         xfade.begin(std::move(tail), outgoing->rate);
     };
     while (!quit_) {
+        if (parked_playing && (!parked_speaker_.load(std::memory_order_relaxed) || quit_)) {
+            out.flush();
+            out.close();
+            game_feed_end_parked(!quit_);
+            parked_playing = false;
+            log_("spotify: parked speaker handed back to the game");
+        }
         if (count() == 0) { platform::sleep_ms(200); continue; }
 
         // Spotify plays its own audio: the engine only steers it and reports its song.
@@ -1107,7 +1145,7 @@ void RadioEngine::worker()
                 src_gen = src_station = -1;
                 order_station = st;   // returning to the previous source now restores its own clock
                 tracks.reset();
-                spotify_set_shuffle(shuffle_.load());   // the player follows the Shuffle setting when picked
+                spotify_set_shuffle(shuffle_for(st) != 0);   // the player follows the station's Shuffle setting when picked
                 away_s = clock_skip_s = 0; clock_walk = 0;
                 {
                     std::lock_guard<std::mutex> lk(resume_mu_);
@@ -1116,7 +1154,8 @@ void RadioEngine::worker()
                 }
             }
             if (was_playing) { out.pause(); was_playing = false; }
-            const float v = volume_gain(volume_.load());
+            const float v = volume_gain(volume_for(st)) *
+                            (media == 1 ? spotify_dialogue_.load(std::memory_order_relaxed) : 1.0f);
             // Through the game: the desktop player's sound is recorded and fed to Custom like local music,
             // and the app itself is turned down so it isn't heard directly. If recording doesn't work, it
             // plays directly. Capturable apps are desktop apps or browser tabs (Spotify, Apple Music,
@@ -1155,6 +1194,43 @@ void RadioEngine::worker()
             np_len_ = (unsigned long long)(sp.len_s * 1000);
             np_pos_ = (unsigned long long)(sp.pos_s * 1000) + 300;   // now_playing() takes the output delay off
             seek_ms_ = 0;
+            const bool want_parked = parked_speaker_.load(std::memory_order_relaxed);
+            if (want_parked && feed && media == 1) {
+                if (!parked_playing) {
+                    if (!out.open(2, 48000)) {
+                        log_("spotify: parked speaker unavailable (no audio output); using Direct");
+                        parked_speaker_.store(false, std::memory_order_relaxed);
+                        platform::sleep_ms(50);
+                        continue;
+                    }
+                    parked_playing = true;
+                    log_("spotify: parked speaker active");
+                }
+                size_t frames = 0;
+                int16_t* dst = out.acquire(20, &frames);
+                if (dst && frames) {
+                    if (parked_pcm.size() < frames * 2) parked_pcm.resize(frames * 2);
+                    const size_t got = game_feed_read_parked(parked_pcm.data(), frames);
+                    if (got) {
+                        for (size_t i = 0; i < got * 2; ++i) {
+                            const float v = std::clamp(parked_pcm[i], -1.0f, 1.0f);
+                            dst[i] = static_cast<int16_t>(std::lround(v * 32767.0f));
+                        }
+                        out.submit(got, 100, gain_.load(), spatial());
+                    }
+                }
+                platform::sleep_ms(5);
+                continue;
+            }
+            if (parked_playing) {
+                // Capture failed or the source changed: give the ring back and fall back to Direct.
+                out.flush();
+                out.close();
+                game_feed_end_parked(false);
+                parked_playing = false;
+                parked_speaker_.store(false, std::memory_order_relaxed);
+                log_("spotify: parked speaker stopped; capture or source unavailable");
+            }
             platform::sleep_ms(50);
             continue;
         }
@@ -1190,7 +1266,7 @@ void RadioEngine::worker()
                 nf.swap(new_files_);
                 files_new_ = false;   // consume notification and its payload under the same lock
             }
-            const bool local_order = order_station >= 0 && order_station < count() &&
+            const bool local_order = order_station == 0 && count() > 0 &&
                                      stations_[order_station].url.empty() && !stations_[order_station].youtube &&
                                      stations_[order_station].media == 0;
             const auto& cur = current_song;
@@ -1200,7 +1276,7 @@ void RadioEngine::worker()
             for (const auto& f : files_) kept += idx.count(f);
             log_("custom-radio: music folder changed: %zu songs (%zu new, %zu removed)", nf.size(),
                  nf.size() - kept, files_.size() - kept);
-            if (local_order && shuffle_) {
+            if (local_order && shuffle_for(order_station)) {
                 // Keep the round going: songs already played stay played, new ones go somewhere in the rest.
                 std::vector<bool> seen(nf.size(), false);
                 std::vector<size_t> done, rest;
@@ -1366,7 +1442,8 @@ void RadioEngine::worker()
                     np_pos_ = 0;
                 }
             } else if (s.url.empty()) {
-                if (jump_target >= 0 && static_cast<size_t>(jump_target) < files_.size()) {
+                const auto& local = local_list(st);
+                if (jump_target >= 0 && static_cast<size_t>(jump_target) < local.size()) {
                     if (order.empty()) reshuffle();
                     for (size_t k = 0; k < order.size(); ++k) {
                         if (order[k] == static_cast<size_t>(jump_target)) {
@@ -1380,10 +1457,10 @@ void RadioEngine::worker()
                     order_pos = restart ? cur_pos : (cur_pos > 0 ? cur_pos - 1 : 0);
                 }
                 // Local music: next file in the play order; skip unreadable files.
-                for (size_t tries = 0; tries < files_.size() && !src; ++tries) {
+                for (size_t tries = 0; tries < local.size() && !src; ++tries) {
                     if (order_pos >= order.size()) reshuffle();
                     cur_pos = order_pos;
-                    const std::wstring& f = files_[order[order_pos++]];
+                    const std::wstring& f = local[order[order_pos++]];
                     const unsigned long long open_started = platform::ticks();
                     src = open_file(f);
                     if (const unsigned long long took = platform::ticks() - open_started; took >= 100)
@@ -1407,7 +1484,7 @@ void RadioEngine::worker()
             src_station = st;
             if (!src) {
                 ++fail_streak;
-                const bool no_songs = s.url.empty() && !s.youtube && s.media == 0 && files_.empty();
+                const bool no_songs = s.url.empty() && !s.youtube && s.media == 0 && local_list(st).empty();
                 if (no_songs) {   // Local Music before any songs: waits for the music folder to get some
                     if (fail_streak == 1) {
                         log_("custom-radio: Local Music has no songs yet; songs put in the music folder play a few seconds later");
@@ -1616,11 +1693,11 @@ void RadioEngine::worker()
         }
         if (got > 0) {
             if (through_game) {
-                const float v = volume_gain(volume_.load()) * gain_.load();
+                const float v = volume_gain(volume_for(src_station)) * gain_.load();
                 game_feed_push(buf, got, src->rate, v);
                 if (pace_clock) pace_ms += got * 1000.0 / src->rate;
             } else {
-                out.submit(got, volume_.load(), gain_.load(), spatial());
+                out.submit(got, volume_for(src_station), gain_.load(), spatial());
             }
             played += got;
             np_pos_ = played;
@@ -1682,6 +1759,12 @@ void RadioEngine::worker()
             }
             src.reset();
         }
+    }
+    if (parked_playing) {
+        out.flush();
+        out.close();
+        game_feed_end_parked(false);
+        parked_playing = false;
     }
     src.reset();
     out.close();

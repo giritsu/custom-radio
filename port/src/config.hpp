@@ -27,6 +27,7 @@ struct Config {
     bool shuffle = true;
     bool remember_position = false;
     bool double_tap_custom = true;   // double-tap D-pad Right in a vehicle: radio on and tuned to Custom (#117)
+    std::string double_tap_station = "previous"; // previous or a station name/id
     int repeat_count = 1;
     bool radio_clock = true;
     int volume = 90;
@@ -90,6 +91,13 @@ struct Config {
     bool spotify_double_tap = true;
     int spotify_parked_seconds = 0;
     int spotify_door_muffle = 35;
+    int spotify_dialogue_volume = 25;
+    int spotify_call_volume = 15;
+    int spotify_cutscene_volume = 20;
+    int spotify_fade_ms = 120;
+    int spotify_hold_ms = 600;
+    int spotify_recovery_ms = 900;
+    int speech_hold_ms = 3000;
     int ad_breaks = 0;   // % chance of a real game advert / news break after a song (#106)
     bool club_lights = true;   // club lights and dancers follow Custom's beat/parts (#146)
     bool play_outside = true;
@@ -103,6 +111,7 @@ struct Config {
     float car_muffle = 0.5f;
     bool local_music = true;
     bool separate_stations = false;   // each source becomes its own station on the radio wheel (restart)
+    bool show_custom = true;          // keep Custom on the radio wheel next to your stations
     bool youtube = true;
     bool yt_auto_download = true, yt_auto_update = true;
     int yt_cache_mb = 2048;

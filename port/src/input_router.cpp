@@ -146,11 +146,17 @@ Effects ControlRouter::tick(const Frame& frame, const Context& context)
         effects.pause_changed = true;
         g_engine.set_playing(true);
     };
-    if ((next || prev) && context.custom_selected && g_engine.visible_count() > 1) {
-        if (next) g_engine.next_station(); else g_engine.prev_station();
+    auto change_source = [&](bool forward) -> bool {
+        if (context.change_source) return context.change_source(context.source_context, forward);
+        if (forward) g_engine.next_station(); else g_engine.prev_station();
         g_engine.request_media();
-        resume();
-        effects.source_changed = true;
+        return true;
+    };
+    if ((next || prev) && context.custom_selected && (context.change_source || g_engine.visible_count() > 1)) {
+        if (change_source(next)) {
+            resume();
+            effects.source_changed = true;
+        }
     }
     if (pause && context.custom_selected) {
         paused_ = !paused_;
@@ -241,12 +247,12 @@ Effects ControlRouter::tick(const Frame& frame, const Context& context)
     const bool wheel_next = open && pad_edge(g_cfg.pad_wheel_source) &&
         !(frame.pad & XI_SHOULDERS & ~g_cfg.pad_wheel_source) && !hold_shared(g_cfg.pad_wheel_source);
     const bool any_source = wheel_next || held_next_source || held_prev_source;
-    if (g_engine.visible_count() > 1 && any_source) {
-        if (held_prev_source && !held_next_source && !wheel_next) g_engine.prev_station();
-        else g_engine.next_station();
-        g_engine.request_media();
-        resume();
-        effects.source_changed = true;
+    if (any_source && (context.change_source || g_engine.visible_count() > 1)) {
+        const bool forward = !(held_prev_source && !held_next_source && !wheel_next);
+        if (change_source(forward)) {
+            resume();
+            effects.source_changed = true;
+        }
     }
 
     const auto held_wheel = [&](std::uint16_t chord) {

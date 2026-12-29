@@ -13,6 +13,7 @@ struct Tab { std::string_view group, title; float advance; };
 inline constexpr Tab tabs[]={
     {"Playback & volume", "Playback", 182.4094f},
     {"Music sources", "Sources", 161.7047f},
+    {"Stations", "Stations", 172.0f},
     {"World radios", "World", 119.5336f},
     {"Wheel & appearance", "Appearance", 229.7602f},
     {"Controls", "Controls", 185.1516f},

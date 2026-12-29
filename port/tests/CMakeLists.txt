@@ -75,6 +75,15 @@ add_executable(native_ad_break_tests ad_break_test.cpp)
 target_compile_features(native_ad_break_tests PRIVATE cxx_std_20)
 add_test(NAME native_ad_break COMMAND native_ad_break_tests)
 
+add_executable(native_spotify_dialogue_tests spotify_dialogue_test.cpp)
+target_include_directories(native_spotify_dialogue_tests PRIVATE ../src)
+add_test(NAME native_spotify_dialogue COMMAND native_spotify_dialogue_tests)
+
+add_executable(native_stations_tests stations_test.cpp)
+target_compile_features(native_stations_tests PRIVATE cxx_std_20)
+target_include_directories(native_stations_tests PRIVATE ../src)
+add_test(NAME native_stations COMMAND native_stations_tests)
+
 add_executable(native_game_audio_hook_tests game_audio.cpp ../src/platform/game_audio.cpp)
 target_compile_features(native_game_audio_hook_tests PRIVATE cxx_std_20)
 target_include_directories(native_game_audio_hook_tests PRIVATE ../src ../src/platform)

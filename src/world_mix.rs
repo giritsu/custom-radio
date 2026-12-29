@@ -71,8 +71,60 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static PLACE_MUSIC: AtomicBool = AtomicBool::new(false);
 static APP_SOURCE: AtomicBool = AtomicBool::new(false);
 static APP_YOURS: AtomicBool = AtomicBool::new(false);
+static CUSTOM_ON_WHEEL: AtomicBool = AtomicBool::new(true);
 fn custom_pickable() -> bool {
-    !APP_SOURCE.load(Ordering::Relaxed) || APP_YOURS.load(Ordering::Relaxed)
+    let on_wheel = CUSTOM_ON_WHEEL.load(Ordering::Relaxed);
+    on_wheel && (!APP_SOURCE.load(Ordering::Relaxed) || APP_YOURS.load(Ordering::Relaxed))
+}
+const EXTRA_MAX: usize = 16;
+#[derive(Clone, Copy)]
+struct ExtraWorld {
+    object: u64,
+    hash: u32,
+    mode: u32,
+    share: i32,
+    ready: bool,
+}
+const EMPTY_EXTRA: ExtraWorld = ExtraWorld {
+    object: 0,
+    hash: 0,
+    mode: MODE_NONE,
+    share: -1,
+    ready: false,
+};
+#[derive(Clone, Copy)]
+struct ExtraWorlds {
+    count: usize,
+    items: [ExtraWorld; EXTRA_MAX],
+}
+static EXTRA: Mutex<ExtraWorlds> = Mutex::new(ExtraWorlds {
+    count: 0,
+    items: [EMPTY_EXTRA; EXTRA_MAX],
+});
+fn extras_snapshot() -> ExtraWorlds {
+    *EXTRA.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn custom_ok() -> bool {
+    let custom = CUSTOM.load(Ordering::Acquire);
+    custom != 0 && custom_pickable()
+}
+fn ours_ready(station: u64, custom: u64, extras: &ExtraWorlds) -> bool {
+    if station == 0 {
+        return false;
+    }
+    if custom != 0 && station == custom {
+        return custom_ok();
+    }
+    extras.items[..extras.count]
+        .iter()
+        .any(|e| e.object == station && e.ready)
+}
+fn any_available() -> bool {
+    if custom_ok() {
+        return true;
+    }
+    let extras = extras_snapshot();
+    extras.items[..extras.count].iter().any(|e| e.ready)
 }
 const KEEP_MAX: usize = 32;
 static KEEP: [AtomicU32; KEEP_MAX] = [const { AtomicU32::new(0) }; KEEP_MAX];
@@ -321,71 +373,97 @@ fn apply_station(station: u64, who: u64, what: u64, place: bool, whose: WorldPic
         return station;
     }
     let custom = CUSTOM.load(Ordering::Acquire);
-    // App-backed sources (Spotify/Apple Music/TIDAL/Media app) are one player, yours: other
-    // radios may only be handed Custom while your own radio is playing it (PR #150).
-    if !custom_pickable() {
-        if station == custom && custom != 0 {
-            let alt = fallback_for(place);
-            if alt != 0 && alt != custom {
-                return alt;
-            }
+    let extras = extras_snapshot();
+    // A game pick of one of our extra station clones: only keep it while that station is the one
+    // playing through the shared feed (ready). Otherwise hand the radio a stock station again.
+    let extra = extras.items[..extras.count]
+        .iter()
+        .find(|e| e.object != 0 && e.object == station)
+        .copied();
+    if let Some(e) = extra {
+        if e.ready && e.mode != MODE_NONE {
+            return station;
+        }
+        let alt = fallback_for(place);
+        if alt != 0 && alt != station && !is_our_extra(alt, &extras) {
+            return alt;
+        }
+        if custom != 0 && custom_ok() && custom != station {
+            return custom;
         }
         return station;
     }
-    if custom != 0 && station != custom {
-        record_fallback(place, station);
-    }
-    let mode = MODE.load(Ordering::Acquire);
-    if mode == MODE_GENRE || custom == 0 {
+    let is_custom = custom != 0 && station == custom;
+    // App-backed sources are one player, yours: other radios may only be handed Custom while
+    // your own radio is playing it (PR #150). The same gate applies to hidden Custom.
+    if is_custom && !custom_ok() {
+        let alt = fallback_for(place);
+        if alt != 0 && alt != custom && !is_our_extra(alt, &extras) {
+            return alt;
+        }
         return station;
+    }
+    let any_extra_ready = extras.items[..extras.count].iter().any(|e| e.ready);
+    if !is_custom && custom == 0 && !any_extra_ready {
+        return station;
+    }
+    if custom != 0 && !is_custom && !is_our_extra(station, &extras) {
+        record_fallback(place, station);
     }
     // Your car, a mission's car and radios a script tunes keep the game's station (PR #137).
     if whose.stays() {
         return station;
     }
+    let mode = MODE.load(Ordering::Acquire);
     // Thrillbilly Mud Club Radio is the Mud Club race's own broadcast: it stays there too (#132).
-    if station != custom && station_hash(station) == MUD_CLUB_HASH {
+    if !is_custom && station_hash(station) == MUD_CLUB_HASH {
         return station;
     }
-    if mode == MODE_NONE {
-        if station == custom {
-            // Substitute a real stock station instead of 0 (radio off / silence).
-            let alt = fallback_for(place);
-            if alt != 0 && alt != custom {
-                return alt;
+    if is_custom {
+        if mode == MODE_GENRE {
+            return station;
+        }
+        let share = share_for(place);
+        if mode == MODE_NONE || share <= 0 {
+            if mode == MODE_NONE || mode == MODE_ANY {
+                let alt = fallback_for(place);
+                if alt != 0 && alt != custom && !is_our_extra(alt, &extras) {
+                    return alt;
+                }
             }
+            return station;
         }
-        return station;
-    }
-    if mode != MODE_ANY {
-        return station;
-    }
-    let share = share_for(place);
-    if station == custom && share <= 0 {
-        let alt = fallback_for(place);
-        if alt != 0 && alt != custom {
-            return alt;
-        }
-        return station;
-    }
-    if station != custom && share <= 0 {
-        return station;
-    }
-    let key = pick_key(who, what, station);
-    let chosen = roll(key, share);
-    if station == custom {
+        let key = pick_key(who, what, station);
+        let chosen = roll(key, share);
         if !chosen {
             let alt = fallback_for(place);
-            if alt != 0 && alt != custom {
+            if alt != 0 && alt != custom && !is_our_extra(alt, &extras) {
                 return alt;
             }
         }
-        station
-    } else if chosen {
-        custom
-    } else {
-        station
+        return station;
     }
+    // A stock station: Custom (world mode any) and any ready extra station with world mode any
+    // get their own roll. Custom keeps its original roll key so its behaviour is unchanged.
+    let custom_share = share_for(place);
+    if mode == MODE_ANY && custom_ok() && custom_share > 0 && roll(pick_key(who, what, station), custom_share) {
+        return custom;
+    }
+    for e in extras.items[..extras.count].iter() {
+        if !e.ready || e.mode != MODE_ANY || e.share <= 0 || e.object == 0 || e.object == station ||
+            e.object == custom {
+            continue;
+        }
+        let key = pick_key(who, what, station) ^ mix64(e.hash as u64);
+        if roll(key, e.share) {
+            return e.object;
+        }
+    }
+    station
+}
+
+fn is_our_extra(station: u64, extras: &ExtraWorlds) -> bool {
+    station != 0 && extras.items[..extras.count].iter().any(|e| e.object == station)
 }
 
 fn apply_policy(regs: *mut Regs, who: u64, what: u64, place: bool, whose: WorldPick) {
@@ -464,7 +542,7 @@ fn place_pick(station: u64, who: u64, what: u64) -> u64 {
     let Some(_life) = services::hook_guard() else {
         return station;
     };
-    if !custom_pickable() {
+    if !any_available() {
         return station;
     }
     let key = pick_key(who, what, station) | 1;
@@ -473,7 +551,8 @@ fn place_pick(station: u64, who: u64, what: u64) -> u64 {
         if let Some(position) = answers.iter().position(|(k, _)| *k == key) {
             let was = answers[position].1;
             let custom = CUSTOM.load(Ordering::Acquire);
-            let good = was == station || (custom != 0 && was == custom);
+            let extras = extras_snapshot();
+            let good = was == station || ours_ready(was, custom, &extras);
             if good {
                 return was;
             }
@@ -895,6 +974,20 @@ pub fn sync_playback(runtime: *mut std::ffi::c_void, playback: &backend::Playbac
     PLACE_MUSIC.store(playback.place_music != 0, Ordering::Release);
     APP_SOURCE.store(playback.app_source != 0, Ordering::Release);
     APP_YOURS.store(playback.app_yours != 0, Ordering::Release);
+    CUSTOM_ON_WHEEL.store(playback.show_custom != 0, Ordering::Release);
+    {
+        let mut extras = EXTRA.lock().unwrap_or_else(|e| e.into_inner());
+        extras.count = (playback.extra_count as usize).min(EXTRA_MAX);
+        for index in 0..EXTRA_MAX {
+            extras.items[index] = ExtraWorld {
+                object: playback.extra_objects[index],
+                hash: playback.extra_hashes[index],
+                mode: playback.extra_world_modes[index],
+                share: playback.extra_world_shares[index],
+                ready: playback.extra_world_ready[index] != 0,
+            };
+        }
+    }
     let end = playback
         .place_keep
         .iter()
@@ -938,6 +1031,11 @@ pub fn shutdown() {
     PLACE_MUSIC.store(false, Ordering::Release);
     APP_SOURCE.store(false, Ordering::Release);
     APP_YOURS.store(false, Ordering::Release);
+    CUSTOM_ON_WHEEL.store(true, Ordering::Release);
+    if let Ok(mut extras) = EXTRA.lock() {
+        extras.count = 0;
+        extras.items = [EMPTY_EXTRA; EXTRA_MAX];
+    }
     KEEP_N.store(0, Ordering::Release);
     PLACE_ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     PLACES_SAID.lock().unwrap_or_else(|e| e.into_inner()).clear();

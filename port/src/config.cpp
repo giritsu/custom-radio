@@ -248,6 +248,8 @@ Config parse_config(const std::string& text)
         else if (key == "APPLE_MUSIC_LAUNCH") c.apple_music_launch = std::atoi(value.c_str()) != 0;
         else if (key == "LOCAL_MUSIC") c.local_music = std::atoi(value.c_str()) != 0;
         else if (key == "SEPARATE_STATIONS") c.separate_stations = std::atoi(value.c_str()) != 0;
+        else if (key == "SHOW_CUSTOM") c.show_custom = std::atoi(value.c_str()) != 0;
+        else if (key == "DOUBLE_TAP_STATION") c.double_tap_station = trim_config(value);
         else if (key == "YOUTUBE") c.youtube = std::atoi(value.c_str()) != 0;
         else if (key == "PLEX") c.plex = std::atoi(value.c_str()) != 0;
         else if (key == "SUBSONIC") c.subsonic = std::atoi(value.c_str()) != 0;
@@ -295,6 +297,13 @@ Config parse_config(const std::string& text)
         else if (key == "SPOTIFY_DOUBLE_TAP") c.spotify_double_tap = std::atoi(value.c_str()) != 0;
         else if (key == "SPOTIFY_PARKED_SECONDS") c.spotify_parked_seconds = std::clamp(std::atoi(value.c_str()), 0, 3600);
         else if (key == "SPOTIFY_DOOR_MUFFLE") c.spotify_door_muffle = std::clamp(std::atoi(value.c_str()), 0, 80);
+        else if (key == "SPOTIFY_DIALOGUE_VOLUME") c.spotify_dialogue_volume = std::clamp(std::atoi(value.c_str()), 0, 100);
+        else if (key == "SPOTIFY_CALL_VOLUME") c.spotify_call_volume = std::clamp(std::atoi(value.c_str()), 0, 100);
+        else if (key == "SPOTIFY_CUTSCENE_VOLUME") c.spotify_cutscene_volume = std::clamp(std::atoi(value.c_str()), 0, 100);
+        else if (key == "SPOTIFY_FADE_MS") c.spotify_fade_ms = std::clamp(std::atoi(value.c_str()), 40, 500);
+        else if (key == "SPOTIFY_HOLD_MS") c.spotify_hold_ms = std::clamp(std::atoi(value.c_str()), 0, 2000);
+        else if (key == "SPOTIFY_RECOVERY_MS") c.spotify_recovery_ms = std::clamp(std::atoi(value.c_str()), 100, 3000);
+        else if (key == "SPEECH_HOLD_MS") c.speech_hold_ms = std::clamp(std::atoi(value.c_str()), 0, 10000);
         else if (key == "AD_BREAKS") c.ad_breaks = std::clamp(std::atoi(value.c_str()), 0, 100);
         else if (key == "CLUB_LIGHTS") c.club_lights = std::atoi(value.c_str()) != 0;
         else if (key == "PLAY_OUTSIDE_CAR") c.play_outside = std::atoi(value.c_str()) != 0;

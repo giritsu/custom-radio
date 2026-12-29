@@ -60,6 +60,13 @@ void game_audio_song_sent();
 void game_audio_set_custom_playing(bool on);
 // True if a Custom stream got your music within the last `ms` milliseconds.
 bool game_audio_custom_heard(unsigned ms);
+// Real parked Spotify speaker: take over the live ring at the game's last read cursor (the
+// game's readers of our music are muted while it is active), read 48 kHz stereo floats for the
+// local spatial output, then hand the ring back to the game (resume = continue from that cursor).
+bool game_feed_begin_parked(unsigned* depth_frames);
+size_t game_feed_read_parked(float* stereo, size_t frames);
+void game_feed_end_parked(bool resume);
+
 // For the log: streams replaced and packets of Custom's song that went through unchanged.
 void game_audio_stats(long long* replaced, long long* missed);
 

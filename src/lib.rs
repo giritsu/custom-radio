@@ -28,7 +28,7 @@ pub const WKTT_KEY: u32 = 0x8AA15692;
 pub static HOOK_GATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 use audio::Audio;
 use backend::{
-    CINEMATIC, DIALOGUE, FOCUSED, INTERIOR, PAUSED, POWERED, SELECTED, State, VALID, Vec3, now,
+    CALL, CINEMATIC, DIALOGUE, FOCUSED, INTERIOR, PAUSED, POWERED, SELECTED, State, VALID, Vec3, now,
 };
 use pengvin_mod::{hooks::Hooks, overlay::Overlay};
 use services::{LIFETIME, Services};
@@ -103,6 +103,8 @@ struct Controller {
     ped_on_foot: u64,
     cinematic: u64,
     dialogue: u64,
+    phone_task: u64,
+    phone_active: u64,
     stopped: bool,
 }
 static CONTROLLER: Mutex<Option<Controller>> = Mutex::new(None);
@@ -299,6 +301,14 @@ fn sample(s: &Services, c: &mut Controller, source: RadioSource) -> Option<State
     {
         flags |= DIALOGUE
     }
+    let phone_in_use = |hash: u64| {
+        hash != 0
+            && s.native(hash, &[p[0]])
+                .is_some_and(|result| result[0] & 255 != 0)
+    };
+    if phone_in_use(c.phone_task) || phone_in_use(c.phone_active) {
+        flags |= CALL;
+    }
     Some(State {
         source: Vec3 {
             x: source.x,
@@ -400,6 +410,8 @@ fn process_input(
         source,
         after_toggle.active,
         playback.double_tap != 0,
+        playback.double_tap_hash as u64,
+        playback.double_tap_index,
     );
     let header = menu::update(
         runtime,
@@ -627,6 +639,8 @@ pub(crate) fn initialize(s: Services, hooks: &Hooks) -> bool {
         ped_on_foot: resolve("PED::IS_PED_ON_FOOT"),
         cinematic: resolve("CAMERA::IS_CINEMATIC_CAM_RENDERING"),
         dialogue: resolve("AUDIO::_IS_ANY_SPEECH_OR_CONVERSATION_PLAYING"),
+        phone_task: resolve("PED::IS_PED_RUNNING_MOBILE_PHONE_TASK"),
+        phone_active: resolve("MOBILE::_IS_PED_MOBILE_PHONE_ACTIVE"),
         monitor: monitor::Monitor::start(runtime),
         stopped: false,
     });

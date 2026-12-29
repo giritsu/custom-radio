@@ -11,7 +11,7 @@
 namespace fm::menu {
 static const std::string youtube_access =
     "Videos and playlists must be public or unlisted. Private links won't play.";
-static const char *groups[] = {"Playback & volume", "Music sources", "World radios", "Wheel & appearance", "Controls"};
+static const char *groups[] = {"Playback & volume", "Music sources", "Stations", "World radios", "Wheel & appearance", "Controls"};
 struct Binding {
     const char *label, *key, *pad;
     Tier tier;
@@ -35,7 +35,7 @@ static constexpr Binding bindings[] = {
     {"Next song (wheel)", "", "pad_wheel_next_track", Tier::advanced},
     {"Previous song (wheel)", "", "pad_wheel_prev_track", Tier::advanced},
 };
-static constexpr int playback_tab=0, sources_tab=1, advanced_tab=5;
+static constexpr int playback_tab=0, sources_tab=1, stations_tab=2, advanced_tab=6;
 static constexpr char advanced_title[]="Advanced settings";
 static constexpr std::string_view alphabet =
     " ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.+!#{}[]:/,~|\"()";
@@ -288,13 +288,16 @@ bool Menu::show_field(const Field &f, Tier tier) const {
     auto get = [&](const char *name) -> const std::string & { return setting(*field(name)); };
     if (f.key == "spotify_auto_car" || f.key == "spotify_keep_pause" || f.key == "spotify_exit_y" ||
         f.key == "spotify_double_tap" || f.key == "spotify_parked_seconds" || f.key == "spotify_door_muffle") {
-        if (get("spotify") != "1" || audio_path() == AudioPath::game || upper(get("mode")) != "WHEEL")
+        if (get("spotify") != "1" || upper(get("mode")) != "WHEEL") return false;
+        if ((f.key == "spotify_auto_car" || f.key == "spotify_keep_pause") && audio_path() == AudioPath::game)
             return false;
         if (f.key == "spotify_double_tap" || f.key == "spotify_parked_seconds" ||
             f.key == "spotify_door_muffle")
             return get("spotify_exit_y") == "1";
         return true;
     }
+    if (f.key == "show_custom" || f.key == "double_tap_station")
+        return get("separate_stations") == "1";
     if (f.key == "world_genre" || f.key == "world_share" || f.key == "place_music" || f.key == "music_boost") {
         if (audio_path() != AudioPath::game) return false;
         if (f.key == "world_share" || f.key == "place_music") return upper(get("world_genre")) == "ANY";

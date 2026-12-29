@@ -122,7 +122,7 @@ bool load_index(const std::wstring& path, std::vector<std::pair<uint64_t, uint32
 // ---- song lengths ----
 constexpr size_t kStations = sizeof(kStationHashes) / sizeof(kStationHashes[0]);
 constexpr size_t kItems = sizeof(kCatalog) / sizeof(kCatalog[0]);
-constexpr size_t kMaxCustomFeeds = 8;
+constexpr size_t kMaxCustomFeeds = 16;
 std::atomic<float> g_custom_len{0.0f};
 std::atomic<float> g_extra_len[kMaxCustomFeeds];
 std::atomic<size_t> g_extra_count{0};
@@ -166,6 +166,11 @@ std::mutex g_ring_mu;
 std::vector<float> g_ring(kRing * 2);
 uint64_t g_written = 0;            // frames written so far
 uint64_t g_flush_at = 0;           // frame where the newest song / skip starts
+// Parked Spotify speaker: a second read cursor into the same live ring (PR #124). While it
+// is active the game's own readers of our music are muted; on resume the ring jumps back to
+// this cursor so the game carries on where the parked speaker stopped.
+struct ParkedCursor { bool active = false; uint64_t cursor = 0; };
+ParkedCursor g_parked;
 std::atomic<unsigned long long> g_quiet_until{0};   // a skip / source change: its short gap isn't noted
 // Where the game last read your music, and when (issue #30). Every few minutes the game ends the Back
 // Country song Custom plays in and starts another, in a new stream: that stream carries on from here
@@ -314,6 +319,10 @@ void fill(Stream& s, float* out, uint32_t frames, uint32_t ch)
     tmp.assign((size_t)frames * ch, 0.0f);
     {
         std::lock_guard<std::mutex> lk(g_ring_mu);
+        if (g_parked.active) {
+            safe_zero(out, static_cast<size_t>(frames) * ch * sizeof(float));
+            return;
+        }
         const uint64_t w = g_written;
         const uint64_t lead = g_live.load() ? kLeadLive : kLead;
         bool placed = false;
@@ -1055,6 +1064,7 @@ void game_audio_uninstall()
         g_cur_tail = false;
         g_cur_cursor = 0;
         g_cur_cursor_set = false;
+        g_parked = {};
         g_show_crcs.clear();
         g_show_item = 0;
         g_index.clear();
@@ -1296,6 +1306,62 @@ long long game_feed_hand_depth()
     if (!g_hand_ms || platform::ticks() - g_hand_ms >= kHandKeepMs || g_hand_cursor > g_written) return -1;
     const uint64_t from = g_hand_cursor < g_flush_at ? g_flush_at : g_hand_cursor;
     return g_written > from ? (long long)(g_written - from) : 0;
+}
+
+bool game_feed_begin_parked(unsigned* depth_frames)
+{
+    std::lock_guard<std::mutex> lk(g_ring_mu);
+    if (g_parked.active || !g_written) return false;
+    const unsigned long long now = platform::ticks();
+    uint64_t cursor = 0;
+    if (g_hand_ms && now - g_hand_ms <= 1500 && g_hand_cursor <= g_written &&
+        g_written - g_hand_cursor <= kRate * 4) {
+        cursor = std::max(g_hand_cursor, g_flush_at);
+    } else {
+        const uint64_t lead = kRate / 5;
+        cursor = g_written > lead ? g_written - lead : g_flush_at;
+        if (cursor < g_flush_at) cursor = g_flush_at;
+    }
+    if (cursor >= g_written) return false;
+    g_parked.active = true;
+    g_parked.cursor = cursor;
+    if (depth_frames) *depth_frames = static_cast<unsigned>(g_written - cursor);
+    return true;
+}
+
+size_t game_feed_read_parked(float* stereo, size_t frames)
+{
+    if (!stereo || !frames) return 0;
+    std::lock_guard<std::mutex> lk(g_ring_mu);
+    if (!g_parked.active) return 0;
+    if (g_parked.cursor < g_flush_at) g_parked.cursor = g_flush_at;
+    if (g_parked.cursor > g_written) g_parked.cursor = g_written;
+    uint64_t available = g_written - g_parked.cursor;
+    if (available > kRing) {
+        g_parked.cursor = g_written - kRing / 2;
+        available = kRing / 2;
+    }
+    const size_t n = static_cast<size_t>(std::min<uint64_t>(frames, available));
+    for (size_t i = 0; i < n; ++i) {
+        const size_t k = static_cast<size_t>((g_parked.cursor + i) % kRing) * 2;
+        stereo[i * 2] = g_ring[k];
+        stereo[i * 2 + 1] = g_ring[k + 1];
+    }
+    g_parked.cursor += n;
+    return n;
+}
+
+void game_feed_end_parked(bool resume)
+{
+    std::lock_guard<std::mutex> lk(g_ring_mu);
+    if (!g_parked.active) return;
+    if (resume) {
+        g_flush_at = std::min(g_parked.cursor, g_written);
+        g_quiet_until = platform::ticks() + 4000;
+    } else {
+        g_flush_at = g_written;
+    }
+    g_parked = {};
 }
 
 bool game_audio_custom_heard(unsigned ms)

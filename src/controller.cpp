@@ -408,22 +408,32 @@ public:
     {
         return index < stationCount ? stationHashes[index] : 0;
     }
-    void setStations(const std::uint32_t* hashes, std::size_t count)
+    void setStations(const std::uint32_t* hashes, const std::uint8_t* visible, std::size_t count)
     {
-        if (!hashes || count == 0 || count > kMaxStations || hashes[0] != kCustomHash) return;
+        if (!hashes || !visible || count == 0 || count > kMaxStations || hashes[0] != kCustomHash) return;
         if (count == stationCount) {
             bool same = true;
-            for (std::size_t i = 0; i < count; ++i) same &= hashes[i] == stationHashes[i];
+            for (std::size_t i = 0; i < count; ++i)
+                same &= hashes[i] == stationHashes[i] && (visible[i] != 0) == stationVisible[i];
             if (same) return;
         }
         if (registered) {
             bool prefix = count >= stationCount;
-            for (std::size_t i = 0; i < stationCount && prefix; ++i) prefix = hashes[i] == stationHashes[i];
+            for (std::size_t i = 0; i < stationCount && prefix; ++i)
+                prefix = hashes[i] == stationHashes[i];
             if (!prefix) return;   // changes while running need a restart
         }
         for (std::size_t i = 0; i < count; ++i) {
-            if (i < stationCount && hashes[i] == stationHashes[i]) continue;
+            const bool nowVisible = visible[i] != 0;
+            if (i < stationCount && hashes[i] == stationHashes[i]) {
+                if (stationVisible[i] != nowVisible) {
+                    stationVisible[i] = nowVisible;
+                    registered = false;   // hide/show clones live
+                }
+                continue;
+            }
             stationHashes[i] = hashes[i];
+            stationVisible[i] = nowVisible;
             stationBuilt[i] = false;
             cloneAddresses[i] = 0;
             clones[i].reset();
@@ -438,12 +448,13 @@ private:
         std::uint32_t selected = 0, powered = 0, interior = 0, no_radio = 0, kind = 0;
         bool operator==(const DiagState&) const = default;
     };
-    static constexpr std::size_t kMaxStations = 8;
+    static constexpr std::size_t kMaxStations = 13;
     std::array<std::uint64_t, NATIVE_COUNT> hashes{};
     bool nativesResolved = false;
     DiagState lastDiag{};
     std::array<std::unique_ptr<CloneStorage>, kMaxStations> clones;
     std::array<std::uint32_t, kMaxStations> stationHashes{{kCustomHash}};
+    std::array<bool, kMaxStations> stationVisible{{true}};
     std::array<std::uint64_t, kMaxStations> cloneAddresses{};
     std::array<bool, kMaxStations> stationBuilt{};
     std::size_t stationCount = 1;
@@ -811,7 +822,16 @@ private:
     {
         if (!cloneAddress) return false;
         std::uint32_t wheel = 0;
+        if (!readValue(b, object + O_WHEEL, wheel)) return false;
         for (std::size_t i = 0; i < stationCount; ++i) {
+            if (!stationVisible[i]) {
+                // A hidden station must not stay in the wheel.
+                for (std::uint32_t j = 0; j < wheel && cloneAddresses[i]; ++j) {
+                    const auto station = ptr(b, object + O_LIST + 8ull * j);
+                    if (station && *station == cloneAddresses[i]) return false;
+                }
+                continue;
+            }
             if (!cloneAddresses[i]) return false;
             if (!stationOnWheel(b, object, cloneAddresses[i], wheel)) return false;
         }
@@ -1155,6 +1175,27 @@ private:
         for (std::size_t i = 0; i < stationCount; ++i) {
             const std::uint64_t address = cloneAddresses[i];
             if (!address) { registerDelay = 60; return; }
+            if (!stationVisible[i]) {
+                std::uint32_t at = count;
+                for (std::uint32_t j = 0; j < count; ++j)
+                    if (list[j] == address) { at = j; break; }
+                if (at < count) {
+                    const bool onWheel = at < wheel;
+                    for (std::uint32_t j = at; j + 1 < count; ++j) list[j] = list[j + 1];
+                    list[count - 1] = 0;
+                    const std::uint32_t newCount = count - 1, newWheel = onWheel ? wheel - 1 : wheel;
+                    const std::uint8_t one = 1;
+                    const bool ok = wr(b, manager + O_LIST, list.data(), 8ull * count) &&
+                                    writeValue(b, manager + O_COUNT, newCount) &&
+                                    writeValue(b, manager + O_WHEEL, newWheel) &&
+                                    wr(b, manager + O_CHANGE, &one, 1);
+                    if (!ok) { registerDelay = 30; return; }
+                    count = newCount;
+                    wheel = newWheel;
+                    logLine(b, "Custom Radio: station removed from the radio wheel");
+                }
+                continue;
+            }
             std::uint32_t at = count;
             for (std::uint32_t j = 0; j < count; ++j)
                 if (list[j] == address) { at = j; break; }
@@ -1170,6 +1211,7 @@ private:
             }
         }
         for (std::size_t i = 0; i < stationCount; ++i) {
+            if (!stationVisible[i]) continue;
             const std::uint64_t address = cloneAddresses[i];
             bool listed = false;
             for (std::uint32_t j = 0; j < count; ++j) listed = listed || list[j] == address;
@@ -1246,9 +1288,10 @@ extern "C" std::uint64_t radio_controller_settings(void* handle)
     return handle ? static_cast<Controller*>(handle)->settingsAddress() : 0;
 }
 
-extern "C" void radio_controller_set_stations(void* handle, const std::uint32_t* hashes, std::size_t count)
+extern "C" void radio_controller_set_stations(void* handle, const std::uint32_t* hashes,
+                                             const std::uint8_t* visible, std::size_t count)
 {
-    if (handle && hashes) static_cast<Controller*>(handle)->setStations(hashes, count);
+    if (handle && hashes && visible) static_cast<Controller*>(handle)->setStations(hashes, visible, count);
 }
 
 extern "C" std::size_t radio_controller_station_count(void* handle)
