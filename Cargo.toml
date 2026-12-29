@@ -1,6 +1,6 @@
 [package]
 name = "custom-radio"
-description = "GTA6 Custom Radio native Linux port for PengVIn"
+description = "Custom Radio native Linux port for PengVIn"
 version = "2.1.0"
 edition = "2024"
 rust-version = "1.100"

@@ -115,7 +115,8 @@ cargo build --profile quick --manifest-path custom-radio/Cargo.toml
 
 For the PengVIn community mods repository:
 
-- Put the full source tree in `custom-radio/`, including `upstream/` because `src/lib.rs` embeds `upstream/package/plugins/gta6-custom-radio/custom-index.lsix` and `dj-index.lsix` with `include_bytes!` at compile time. The community `build.sh` `stage_mod` excludes `upstream/`, `src/`, `port/`, etc. from the final package; it ships `mod.toml`, `libcustom_radio.so`, `LICENSE` and `README.md`.
+- Put the full source tree in `custom-radio/`, including `upstream/` because `src/lib.rs` embeds `upstream/package/plugins/gta6-custom-radio/custom-index.lsix` and `dj-index.lsix` with `include_bytes!` at compile time. The community `build.sh` `stage_mod` excludes `upstream/`, `src/`, `port/`, etc. from the final package; it ships `mod.toml`, `libcustom_radio.so`, `LICENSE`, `README.md` and `icon.png`.
+- Put `icon.png` in `custom-radio/` so the launcher's mod browser shows the Custom Radio logo (copy `port/assets/custom.png`).
 - Add `"custom-radio"` to the root `Cargo.toml` workspace `exclude` list.
 - Add `"custom-radio:libcustom_radio.so"` to the `STANDALONE_MODS` list in `build.sh`.
 - Add a `catalog.json` entry with `"id": "custom-radio"`, `"name": "Custom Radio"`, `"library": "libcustom_radio.so"`, `"path": "custom-radio"`, `"workspace": false`, `"cxx": true`, `"category": "Audio"`, `"requires": []`, and the upstream URL `https://github.com/kunaiss/GTA-6-Custom-Radio-Station`.
