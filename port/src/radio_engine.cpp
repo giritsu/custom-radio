@@ -1206,6 +1206,7 @@ void RadioEngine::worker()
                     parked_playing = true;
                     log_("spotify: parked speaker active");
                 }
+                out.resume();
                 size_t frames = 0;
                 int16_t* dst = out.acquire(20, &frames);
                 if (dst && frames) {
@@ -1220,6 +1221,13 @@ void RadioEngine::worker()
                     }
                 }
                 platform::sleep_ms(5);
+                continue;
+            }
+            if (parked_playing && want_parked) {
+                // Paused or between capture frames: keep the parked ring cursor, mute the local
+                // output, and resume in place when playback returns.
+                out.pause();
+                platform::sleep_ms(10);
                 continue;
             }
             if (parked_playing) {

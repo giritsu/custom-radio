@@ -122,7 +122,7 @@ bool load_index(const std::wstring& path, std::vector<std::pair<uint64_t, uint32
 // ---- song lengths ----
 constexpr size_t kStations = sizeof(kStationHashes) / sizeof(kStationHashes[0]);
 constexpr size_t kItems = sizeof(kCatalog) / sizeof(kCatalog[0]);
-constexpr size_t kMaxCustomFeeds = 16;
+constexpr size_t kMaxCustomFeeds = 90;
 std::atomic<float> g_custom_len{0.0f};
 std::atomic<float> g_extra_len[kMaxCustomFeeds];
 std::atomic<size_t> g_extra_count{0};

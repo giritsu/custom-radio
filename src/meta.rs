@@ -19,7 +19,7 @@ use std::{
 
 const LOOKUP: usize = 0x04e7e0f0;
 const TYPE_RADIO_SETTINGS: u32 = 0x36;
-pub const MAX_STATIONS: usize = 13;
+pub const MAX_STATIONS: usize = 90;
 // push rsi; push rdi; push rbx; sub rsp,20h; xor r9d,r9d; mov edi,r8d; mov rbx,rcx
 pub const SIGNATURE: &[u8] = &[
     0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x45, 0x31, 0xc9, 0x44, 0x89, 0xc7, 0x48, 0x89, 0xcb,
@@ -175,6 +175,8 @@ mod tests {
     use super::*;
     use pengvin_mod::hooks::Regs;
 
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn regs(hash: u32, kind: u32) -> Regs {
         let mut r = Regs::default();
         r.rdx = hash as u64;
@@ -184,6 +186,7 @@ mod tests {
 
     #[test]
     fn answers_only_custom_station_settings_and_leaves_other_results() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_settings(0x123456);
         unsafe {
             let mut ours = regs(STATION_KEY, TYPE_RADIO_SETTINGS);
@@ -215,6 +218,7 @@ mod tests {
 
     #[test]
     fn answers_separate_station_hashes() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_station_entries(&[(STATION_KEY, 0x1000), (0xAABBCCDD, 0x2000)]);
         unsafe {
             let mut extra = regs(0xAABBCCDD, TYPE_RADIO_SETTINGS);

@@ -14,6 +14,7 @@ mod station_label;
 #[cfg(test)]
 mod tests;
 mod wheel;
+mod wheel_window;
 mod world_mix;
 
 unsafe extern "C" {
@@ -87,6 +88,7 @@ unsafe extern "C" {
         block: *const NativeBlock,
         error: *mut c_char,
         error_size: u32,
+        wheel_room: u32,
     ) -> *mut c_void;
     fn radio_adapter_tick(handle: *mut c_void, block: *const NativeBlock, source: *mut RadioSource);
     fn radio_adapter_vehicle(handle: *mut c_void, source: *const RadioSource);
@@ -456,10 +458,10 @@ pub(crate) fn tick(_frame: u32, _dt: f64, player: bool) {
     unsafe { radio_adapter_tick(c.backend as *mut _, &block(s), &mut source) };
     unsafe { radio_adapter_vehicle(c.backend as *mut _, &source) };
     {
-        let mut entries = [backend::StationEntry::default(); 16];
+        let mut entries = [backend::StationEntry::default(); 90];
         let count = backend::stations_into(c.backend as usize, &mut entries);
-        let mut pairs = [(0u32, 0usize); 16];
-        let mut objects = [0u64; 16];
+        let mut pairs = [(0u32, 0usize); 90];
+        let mut objects = [0u64; 90];
         let mut object_count = 0usize;
         for index in 0..count {
             pairs[index] = (entries[index].hash, entries[index].settings as usize);
@@ -498,6 +500,7 @@ pub(crate) fn shutdown() {
     let _life = LIFETIME.write().unwrap_or_else(|error| error.into_inner());
     let services_ref = services::get();
     world_mix::shutdown();
+    wheel_window::shutdown();
     beat_lights::shutdown();
     double_tap::reset();
     HOOK_GATE.store(0, std::sync::atomic::Ordering::Release);
@@ -536,6 +539,7 @@ pub(crate) fn initialize(s: Services, hooks: &Hooks) -> bool {
         || !station_label::stage(&s, hooks)
         || !metadata::stage(&s, hooks)
         || !beat_lights::stage(&s, hooks)
+        || !wheel_window::stage(&s, hooks)
         || !world_mix::stage(&s, hooks)
     {
         return false;
@@ -617,6 +621,7 @@ pub(crate) fn initialize(s: Services, hooks: &Hooks) -> bool {
             &block(s),
             error.as_mut_ptr(),
             256,
+            wheel_window::room(),
         )
     } as usize;
     if runtime == 0 {

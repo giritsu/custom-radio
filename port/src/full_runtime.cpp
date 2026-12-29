@@ -82,6 +82,24 @@ void flush_logs(const NativeBlock& native)
     if (!native.log || !g_logging_enabled.load(std::memory_order_relaxed)) return;
     for (const auto& message : messages) native.log(native.context, message.c_str(), message.size());
 }
+bool genre_name_is(const std::string& value, const char* lower_literal)
+{
+    const size_t n = std::strlen(lower_literal);
+    if (value.size() != n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char c = static_cast<unsigned char>(value[i]);
+        if (static_cast<char>(std::tolower(c)) != lower_literal[i]) return false;
+    }
+    return true;
+}
+std::uint32_t station_genre_mode(const std::string& genre)
+{
+    if (genre.empty() || genre_name_is(genre, "none") || genre_name_is(genre, "off") ||
+        genre_name_is(genre, "0")) return 1;
+    if (genre_name_is(genre, "any")) return 2;
+    return 0;
+}
+
 std::uint32_t joaat_string(const std::string& text)
 {
     std::uint32_t hash = 0;
@@ -336,6 +354,7 @@ struct Runtime {
     std::array<SlotKind, RadioEngine::kMaxStations> slot_kinds{};
     std::array<bool, RadioEngine::kMaxStations> slot_removed{};
     std::vector<std::string> known_youtube;
+    std::unordered_set<int> manual_youtube_slots;
     struct StationMember {
         std::string name;
         std::string dir;
@@ -357,15 +376,20 @@ struct Runtime {
         int shuffle = -1;
         std::string world_genre;
         int world_share = -1;
+        int own_world_mode = -1;   // -1 inherit global policy; 0 genre, 1 none, 2 any
+        std::uint64_t object = 0;  // cached controller clone object once registered
         std::vector<StationMember> members;
         int active_member = 0;
     };
     std::vector<ExtraStation> extra_stations;
-    std::array<float, 16> extra_lengths{};
+    std::array<float, 90> extra_lengths{};
     bool separate_stations = false;
     bool show_custom_effective = true;
+    bool extra_playback_dirty = true;
+    uint32_t wheel_room = 7;
     std::string station_prev_id, station_cur_id;
     int current_wheel_station = 0, previous_wheel_station = 0;
+    bool wheel_station_tracking = false;
     bool parked_ring_active = false;
     int parked_member_engine = -1;
     void* controller = nullptr;
@@ -1525,11 +1549,18 @@ void Runtime::publish(const sr_state& state)
     if (separate_stations && state_valid && custom_selected) {
         const std::uint32_t wheel = state.reserved;
         if (wheel != auto_car_wheel) auto_car_source = -1;
-        if (wheel != static_cast<std::uint32_t>(std::max(0, current_wheel_station))) {
+        if (!wheel_station_tracking) {
+            wheel_station_tracking = true;
+            current_wheel_station = static_cast<int>(wheel);
+            const ExtraStation* ex = extra_for_wheel(wheel);
+            station_cur_id = ex ? std::to_string(ex->id) : std::string();
+        } else if (wheel != static_cast<std::uint32_t>(std::max(0, current_wheel_station))) {
             if (current_wheel_station > 0) {
                 if (const ExtraStation* old = extra_for_wheel(static_cast<std::uint32_t>(current_wheel_station)))
                     station_prev_id = std::to_string(old->id);
                 previous_wheel_station = current_wheel_station;
+            } else if (wheel > 0) {
+                station_prev_id = "custom";
             }
             current_wheel_station = static_cast<int>(wheel);
             const ExtraStation* ex = extra_for_wheel(wheel);
@@ -1640,8 +1671,8 @@ void Runtime::publish(const sr_state& state)
         ring_capture_ok = sp.target == 1 && sp.found && sp.desktop_app && !spotcap_failed(1);
     }
     const bool want_parked_ring = parked_spotify && parked_ok && ring_capture_ok;
+    if (parked_spotify && parked_ok) g_engine.request_media();
     if (want_parked_ring) {
-        g_engine.request_media();
         if (!parked_ring_active) {
             unsigned depth = 0;
             if (game_feed_begin_parked(&depth)) {
@@ -1944,21 +1975,24 @@ void Runtime::publish(const sr_state& state)
     playback.source_index = current_station_visible
         ? static_cast<uint32_t>(std::max(0, g_engine.visible_pos(current_engine_station))) + 1u : 0u;
     playback.source_count = static_cast<uint32_t>(std::max(0, g_engine.visible_count()));
-    playback.extra_count = static_cast<uint32_t>(std::min<size_t>(extra_stations.size(), 16));
-    for (size_t i = 0; i < 16; ++i) {
-        if (i < extra_stations.size()) {
-            playback.extra_hashes[i] = extra_stations[i].hash;
-            const auto& extra = extra_stations[i];
-            std::string display = extra.name;
-            if (extra.is_group && extra.members.size() > 1) {
-                const int at = std::clamp(extra.active_member, 0, static_cast<int>(extra.members.size()) - 1);
-                display += " (" + std::to_string(at + 1) + " of " + std::to_string(extra.members.size()) + ")";
+    if (extra_playback_dirty) {
+        playback.extra_count = static_cast<uint32_t>(std::min<size_t>(extra_stations.size(), 90));
+        for (size_t i = 0; i < 90; ++i) {
+            if (i < extra_stations.size()) {
+                playback.extra_hashes[i] = extra_stations[i].hash;
+                const auto& extra = extra_stations[i];
+                std::string display = extra.name;
+                if (extra.is_group && extra.members.size() > 1) {
+                    const int at = std::clamp(extra.active_member, 0, static_cast<int>(extra.members.size()) - 1);
+                    display += " (" + std::to_string(at + 1) + " of " + std::to_string(extra.members.size()) + ")";
+                }
+                copy_text(playback.extra_names[i], display);
+            } else {
+                playback.extra_hashes[i] = 0;
+                copy_text(playback.extra_names[i], "");
             }
-            copy_text(playback.extra_names[i], display);
-        } else {
-            playback.extra_hashes[i] = 0;
-            copy_text(playback.extra_names[i], "");
         }
+        extra_playback_dirty = false;
     }
     if (station_changed) copy_text(playback.station, station_name);
     if (logo_changed) copy_text(playback.custom_logo, custom_logo);
@@ -2028,29 +2062,26 @@ void Runtime::publish(const sr_state& state)
         playback.app_source = app_source ? 1u : 0u;
         playback.app_yours = (app_source && custom_selected && running && !controls.user_paused()) ? 1u : 0u;
     }
-    for (size_t i = 0; i < 16; ++i) {
+    for (size_t i = 0; i < 90; ++i) {
         playback.extra_objects[i] = 0;
         playback.extra_world_modes[i] = 1;
         playback.extra_world_shares[i] = -1;
         playback.extra_world_ready[i] = 0;
     }
-    for (size_t i = 0; i < extra_stations.size() && i < 16; ++i) {
-        const ExtraStation& ex = extra_stations[i];
-        if (controller) {
+    const std::uint32_t global_world_mode = (!g_cfg.wheel_mode || !game_feed_active)
+        ? 1u : station_genre_mode(g_cfg.world_genre);
+    const bool world_feeds_on = g_cfg.wheel_mode && game_feed_active;
+    for (size_t i = 0; i < extra_stations.size() && i < 90; ++i) {
+        ExtraStation& ex = extra_stations[i];
+        if (controller && ex.object == 0) {
             std::uint32_t entry_hash = 0;
             std::uint64_t object = 0, settings = 0;
             radio_controller_station_entry(controller, i + 1, &entry_hash, &object, &settings);
-            if (entry_hash == ex.hash) playback.extra_objects[i] = object;
+            if (entry_hash == ex.hash) ex.object = object;
         }
-        auto mode_of = [](std::string genre) -> std::uint32_t {
-            for (char& ch : genre) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-            genre = fm::stations::trim(genre);
-            if (genre.empty() || genre == "none" || genre == "off" || genre == "0") return 1;
-            if (genre == "any") return 2;
-            return 0;
-        };
-        const std::uint32_t mode = (!g_cfg.wheel_mode || !game_feed_active) ? 1u
-            : mode_of(ex.world_genre.empty() ? g_cfg.world_genre : ex.world_genre);
+        playback.extra_objects[i] = ex.object;
+        const std::uint32_t mode = !world_feeds_on ? 1u
+            : static_cast<std::uint32_t>(ex.own_world_mode >= 0 ? ex.own_world_mode : global_world_mode);
         const int share = std::clamp(ex.world_share >= 0 ? ex.world_share : g_cfg.world_share, 0, 100);
         playback.extra_world_modes[i] = mode;
         playback.extra_world_shares[i] = share;
@@ -2065,7 +2096,7 @@ void Runtime::publish(const sr_state& state)
         }
         const bool app_ok = !app_kind || (custom_selected && running && !controls.user_paused());
         playback.extra_world_ready[i] = (separate_stations && ex.on_wheel && same_engine && app_ok &&
-                                         mode == 2 && share > 0) ? 1u : 0u;
+                                         mode != 1 && (mode == 0 || share > 0)) ? 1u : 0u;
     }
     copy_text(playback.place_keep, g_cfg.place_keep);
     if (g_cfg.cover_art) {
@@ -2102,13 +2133,13 @@ std::uint32_t Runtime::selected_custom_hash(std::uint32_t wheel_index) const
 {
     if (wheel_index > 0 && wheel_index <= extra_stations.size())
         return extra_stations[wheel_index - 1].hash;
-    if (!show_custom_effective && !extra_stations.empty()) return extra_stations.front().hash;
     return 0xF60CF1EAu;
 }
 
 void Runtime::sync_extra_stations()
 {
     show_custom_effective = g_cfg.show_custom || extra_stations.empty();
+    extra_playback_dirty = true;
     std::vector<std::uint32_t> hashes;
     std::vector<std::uint8_t> visible;
     hashes.push_back(0xF60CF1EAu);
@@ -2119,8 +2150,13 @@ void Runtime::sync_extra_stations()
             visible.push_back(1);
         }
     }
-    if (controller)
+    if (controller) {
         radio_controller_set_stations(controller, hashes.data(), visible.data(), hashes.size());
+        std::vector<const char*> genres;
+        genres.reserve(extra_stations.size());
+        for (const auto& extra : extra_stations) genres.push_back(extra.world_genre.c_str());
+        radio_controller_set_station_genres(controller, genres.data(), genres.size());
+    }
     log_line("Custom Radio: stations on the radio wheel: %zu (separate stations %s)",
              extra_stations.size() + (show_custom_effective ? 1u : 0u), separate_stations ? "on" : "off");
 }
@@ -2536,6 +2572,7 @@ void Runtime::reconcile_youtube()
         const auto found = std::find(ids.begin(), ids.end(), id);
         if (found != ids.end()) {
             const int index = static_cast<int>(std::distance(ids.begin(), found));
+            if (manual_youtube_slots.count(index)) continue;   // a station.ini source=youtube station keeps its own source
             slot_removed[index] = true;
             g_engine.set_station_off(index, true);
             log_line("youtube: '%s' was taken out of youtube.txt, so it's off Custom",
@@ -2593,7 +2630,7 @@ void Runtime::refresh_menu()
 // Adapter wrappers
 extern "C" void* full_runtime_create(const char* data_dir, const sr_output* output,
                           const platform::AudioOps* audio, const NativeBlock* native,
-                          char* error, uint32_t error_size)
+                          char* error, uint32_t error_size, uint32_t wheel_room_param)
 {
     if (!data_dir || !output || !audio || !native) return nullptr;
     try {
@@ -2609,6 +2646,8 @@ extern "C" void* full_runtime_create(const char* data_dir, const sr_output* outp
         if (!std::filesystem::exists(root / "music", ec))
             std::filesystem::create_directories(root / "music", ec);
         auto runtime = std::make_unique<Runtime>(root, *output, *audio, *native);
+        runtime->wheel_room = static_cast<uint32_t>(std::clamp<int>(
+            static_cast<int>(wheel_room_param), 0, 89));
         platform::install_audio_ops(&runtime->audio);
         runtime->init({});
         return runtime.release();

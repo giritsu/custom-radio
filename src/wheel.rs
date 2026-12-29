@@ -28,7 +28,7 @@ static TILE_DIAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 static TILE_IMAGES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static TILE_CONTEXT: AtomicUsize = AtomicUsize::new(0);
 const MIN_WHEEL_CELLS: u32 = 25;
-const MAX_WHEEL_CELLS: u32 = 64;
+const MAX_WHEEL_CELLS: u32 = 128;
 fn wheel_cell_count_ok(cells: u32) -> bool {
     (MIN_WHEEL_CELLS..=MAX_WHEEL_CELLS).contains(&cells)
 }

@@ -217,7 +217,7 @@ void NativePane::refresh(){
             if(menu.act.stations){
                 auto list=menu.act.stations();
                 const int total=int(list.size());
-                for(int i=0;i<total && i<128;++i){
+                for(int i=0;i<total && i<512;++i){
                     const auto& s=list[i];
                     std::string label=s.name;
                     if(s.is_group)label+=" (group)";

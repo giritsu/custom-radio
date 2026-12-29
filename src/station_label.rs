@@ -88,7 +88,7 @@ static STORE: Mutex<LabelStore> = Mutex::new(LabelStore {
 });
 const DEFAULT_NAME: &str = "Custom Radio";
 const MAX_NAME_BYTES: usize = 96;
-const MAX_STATIONS: usize = 8;
+const MAX_STATIONS: usize = 90;
 
 pub fn sanitize_name(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -115,6 +115,15 @@ pub fn set_name(raw: &str) {
 
 /// Updates the wheel label of one of our stations (Custom or a separate wheel station).
 pub fn set_station_name(hash: u32, raw: &str) {
+    // Hot path: playbacks without a name change call this for every wheel station each tick.
+    let clean = raw.trim();
+    if let Ok(names) = NAMES.read() {
+        if let Some((_, existing)) = names.iter().find(|(key, _)| *key == hash) {
+            if !clean.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')) && existing == clean {
+                return;
+            }
+        }
+    }
     let next = sanitize_name(raw);
     let Ok(mut names) = NAMES.write() else { return };
     if let Some(entry) = names.iter_mut().find(|(key, _)| *key == hash) {

@@ -249,6 +249,7 @@ Config parse_config(const std::string& text)
         else if (key == "LOCAL_MUSIC") c.local_music = std::atoi(value.c_str()) != 0;
         else if (key == "SEPARATE_STATIONS") c.separate_stations = std::atoi(value.c_str()) != 0;
         else if (key == "SHOW_CUSTOM") c.show_custom = std::atoi(value.c_str()) != 0;
+        else if (key == "STATION_LIMIT") c.station_limit = std::clamp(std::atoi(value.c_str()), 0, 89);
         else if (key == "DOUBLE_TAP_STATION") c.double_tap_station = trim_config(value);
         else if (key == "YOUTUBE") c.youtube = std::atoi(value.c_str()) != 0;
         else if (key == "PLEX") c.plex = std::atoi(value.c_str()) != 0;

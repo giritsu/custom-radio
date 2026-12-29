@@ -40,16 +40,16 @@ struct PlaybackInfo {
     char lyric[1024];
     char custom_logo[128];
     uint32_t extra_count;
-    uint32_t extra_hashes[16];
-    char extra_names[16][64];
+    uint32_t extra_hashes[90];
+    char extra_names[90][64];
     uint32_t double_tap_hash;
     uint32_t double_tap_index;
     uint32_t show_custom;
     uint32_t separate_stations;
-    uint64_t extra_objects[16];
-    uint32_t extra_world_modes[16];
-    int32_t extra_world_shares[16];
-    uint32_t extra_world_ready[16];
+    uint64_t extra_objects[90];
+    uint32_t extra_world_modes[90];
+    int32_t extra_world_shares[90];
+    uint32_t extra_world_ready[90];
 };
 struct MenuHeader {
     uint32_t revision;
@@ -85,7 +85,7 @@ struct TrackRow {
 extern "C" {
 void* full_runtime_create(const char* data_dir, const sr_output* output,
                           const platform::AudioOps* audio, const NativeBlock* native,
-                          char* error, uint32_t error_size);
+                          char* error, uint32_t error_size, uint32_t wheel_room);
 void full_runtime_destroy(void*);
 void full_runtime_frame(void*, const sr_state*);
 void full_runtime_vehicle(void*, const RadioSource*);

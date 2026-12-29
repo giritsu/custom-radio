@@ -22,11 +22,12 @@ extern "C" uint64_t spotify_radio_now()
 }
 extern "C" void* radio_adapter_create(
     const char* data, const sr_output* output, const fm::platform::AudioOps* audio,
-    const NativeBlock* native, char* error, uint32_t error_size)
+    const NativeBlock* native, char* error, uint32_t error_size, uint32_t wheel_room)
 {
     auto* adapter = new(std::nothrow) Adapter{};
     if (!adapter) return nullptr;
-    adapter->runtime = fm::native::full_runtime_create(data, output, audio, native, error, error_size);
+    adapter->runtime = fm::native::full_runtime_create(data, output, audio, native, error, error_size,
+                                                      wheel_room);
     if (adapter->runtime) fm::native::full_runtime_set_controller(adapter->runtime, adapter->controller);
     if (!adapter->runtime) {
         radio_controller_destroy(adapter->controller);

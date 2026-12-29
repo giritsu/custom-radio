@@ -112,6 +112,7 @@ struct Config {
     bool local_music = true;
     bool separate_stations = false;   // each source becomes its own station on the radio wheel (restart)
     bool show_custom = true;          // keep Custom on the radio wheel next to your stations
+    int station_limit = 89;            // most of your stations on the wheel (0..89)
     bool youtube = true;
     bool yt_auto_download = true, yt_auto_update = true;
     int yt_cache_mb = 2048;

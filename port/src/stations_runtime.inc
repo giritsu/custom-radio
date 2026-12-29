@@ -87,6 +87,7 @@ std::uint32_t Runtime::double_tap_target_hash() const
     };
     auto by_id = [&](const std::string& id) -> std::uint32_t {
         if (id.empty()) return 0;
+        if (id == "custom") return 0xF60CF1EAu;
         for (const auto& e : extra_stations)
             if (e.id > 0 && std::to_string(e.id) == id) return e.hash;
         for (const auto& e : extra_stations)
@@ -342,7 +343,7 @@ void Runtime::prepare_stations(std::vector<fm::Station>& stations)
                     slot_kinds[slot] = SlotKind::youtube;
                     youtube_slots.push_back(slot);
                     startup_youtube_urls.push_back(url);
-                    known_youtube.push_back(key);
+                    manual_youtube_slots.insert(slot);
                     youtube_status[key] = g_cfg.youtube ? "Checking" : "Disabled";
                 } else {
                     ids[slot] = opaque_id("stream:", url);
@@ -487,9 +488,11 @@ void Runtime::prepare_stations(std::vector<fm::Station>& stations)
         for (int k : slot) if (k >= 0) ordered.push_back(std::move(entries[static_cast<size_t>(k)]));
         entries = std::move(ordered);
     }
-    const size_t max_extras = 12;   // Custom + 12 fits the port controller/meta station table
+    const size_t max_extras = std::min<size_t>({89, wheel_room,
+        static_cast<size_t>(std::clamp(g_cfg.station_limit, 0, 89))});
     if (entries.size() > max_extras) {
-        log_line("stations: %zu stations; the wheel takes the first %zu in wheel order", entries.size(), max_extras);
+        log_line("stations: %zu stations; the wheel takes the first %zu in wheel order (room %u)", entries.size(),
+                 max_extras, wheel_room);
         entries.resize(max_extras);
     }
     std::uint32_t next_hash = 0;
@@ -507,15 +510,19 @@ void Runtime::prepare_stations(std::vector<fm::Station>& stations)
         ex.shuffle = cfg.shuffle;
         ex.world_genre = cfg.world_genre;
         ex.world_share = cfg.world_share;
+        ex.own_world_mode = cfg.world_genre.empty() ? -1 : static_cast<int>(station_genre_mode(cfg.world_genre));
         ex.source = cfg.source;
         ex.hash = joaat_string("VIP_RADIO_CUSTOM" + std::to_string(cfg.id));
         int salt = 0;
-        while (ex.hash == 0 || ex.hash == 0xF60CF1EAu || ex.hash == next_hash) {
+        auto duplicate_hash = [&] {
+            if (ex.hash == 0 || ex.hash == 0xF60CF1EAu) return true;
+            for (const auto& older : extra_stations) if (older.hash == ex.hash) return true;
+            return false;
+        };
+        while (duplicate_hash()) {
             ex.hash = joaat_string("VIP_RADIO_CUSTOM#" + std::to_string(cfg.id) + "#" + std::to_string(++salt));
         }
-        next_hash = ex.hash;
-        for (const auto& older : extra_stations)
-            if (older.hash == ex.hash) { /* extremely unlikely; ids are unique */ }
+        (void)next_hash;
         if (entry.group) {
             ex.logo_file = prepare_station_logo(fs::path(cfg.dir), {}, cfg.id, cfg.name);
             for (size_t mi : entry.members) {
@@ -548,6 +555,7 @@ void Runtime::prepare_stations(std::vector<fm::Station>& stations)
         extra_stations.push_back(std::move(ex));
     }
     show_custom_effective = g_cfg.show_custom || extra_stations.empty();
+    extra_playback_dirty = true;
     log_line("Custom Radio: stations on the radio wheel: %zu (separate stations on, Custom %s)",
              extra_stations.size() + (show_custom_effective ? 1u : 0u),
              show_custom_effective ? "shown" : "hidden");
@@ -561,6 +569,7 @@ bool Runtime::change_station_source(bool next)
     const int count = static_cast<int>(station->members.size());
     station->active_member = (std::clamp(station->active_member, 0, count - 1) + (next ? 1 : count - 1)) % count;
     const int target = extra_target_engine(*station);
+    if (static_cast<std::uint32_t>(std::max(0, current_wheel_station)) == auto_car_wheel) auto_car_source = -1;
     if (target >= 0 && target < static_cast<int>(g_engine.station_count()) && g_engine.select_station(target)) {
         const SlotKind kind = slot_kinds[static_cast<size_t>(target)];
         if (kind == SlotKind::spotify || kind == SlotKind::apple || kind == SlotKind::tidal ||
@@ -757,7 +766,11 @@ std::string Runtime::set_station_menu(const std::string& id, const std::string& 
     }
     if (k == "world_genre") {
         if (!write_key(ini, "world_genre", v)) return "Could not write the station settings.";
-        if (owner && !member) owner->world_genre = v;
+        if (owner && !member) {
+            owner->world_genre = v;
+            owner->own_world_mode = v.empty() ? -1 : static_cast<int>(station_genre_mode(v));
+            sync_extra_stations();
+        }
         return {};
     }
     if (k == "world_share") {

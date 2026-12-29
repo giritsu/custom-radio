@@ -76,7 +76,7 @@ fn custom_pickable() -> bool {
     let on_wheel = CUSTOM_ON_WHEEL.load(Ordering::Relaxed);
     on_wheel && (!APP_SOURCE.load(Ordering::Relaxed) || APP_YOURS.load(Ordering::Relaxed))
 }
-const EXTRA_MAX: usize = 16;
+const EXTRA_MAX: usize = 90;
 #[derive(Clone, Copy)]
 struct ExtraWorld {
     object: u64,

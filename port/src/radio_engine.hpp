@@ -142,7 +142,7 @@ public:
     // Adds a music source while running (any thread; e.g. a YouTube link added in game). Returns its
     // index, or -1 when the list is full (kMaxStations).
     int          add_station(Station s);
-    static constexpr int kMaxLibraryStations=64, kMaxStations=kMaxLibraryStations+4; // Spotify, Apple Music, TIDAL and Media app each have a slot
+    static constexpr int kMaxLibraryStations=156, kMaxStations=kMaxLibraryStations+4; // Spotify, Apple Music, TIDAL and Media app each have a slot
     std::wstring station_name(int i) const;
     std::string  station_url(int i) const { return (i >= 0 && i < count()) ? stations_[i].url : std::string(); }
     // Takes a source off Custom (or puts it back), e.g. a link removed from youtube.txt while the game

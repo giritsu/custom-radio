@@ -40,7 +40,7 @@ const PARTFROM_BYTES: [u8; 9] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8b,
 const GATE_RVA: usize = 0x4af040;
 const GATE_PREFIX: [u8; 4] = [0xc5, 0xfa, 0x10, 0x05];
 
-const MAX_STATIONS: usize = 8;
+const MAX_STATIONS: usize = 90;
 static MEMORY: OnceLock<MemoryApi> = OnceLock::new();
 static BASE: AtomicU64 = AtomicU64::new(0);
 static ENABLED: AtomicBool = AtomicBool::new(false);
