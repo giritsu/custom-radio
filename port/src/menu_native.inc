@@ -160,6 +160,7 @@ void NativePane::open(const Actions& a){
 void NativePane::cancel(){
     files.cancel(); links.cancel();
     page=Page::root;focus_id.clear();return_id.clear();
+    pending_link.clear();link_target.clear();link_current.clear();
     ++edit_token;
     menu.spec=nullptr;
     menu.draft.clear();
@@ -432,6 +433,13 @@ void NativePane::back(){
         if(menu.visible())menu.go(4);
         menu.spec=nullptr;menu.draft.clear();return_id.clear();
         navigate(Page::station,"st.name");
+    }else if(page==Page::value && menu.spec &&
+             (menu.spec->key=="@link_name" || menu.spec->key=="@link_rename")){
+        const bool renaming=menu.spec->key=="@link_rename";
+        if(menu.visible())menu.go(4);
+        menu.spec=nullptr;menu.draft.clear();return_id.clear();
+        pending_link.clear();link_target.clear();link_current.clear();
+        navigate(renaming?Page::item:Page::library,renaming?"links.rename":"links.add");
     }
     else if(page==Page::remove){files.cancel();links.cancel();navigate(Page::item,"item.remove");}
     else if(page==Page::item){
@@ -487,6 +495,43 @@ static constexpr int library_window=128;
 void NativePane::open_station(const std::string& id){
     station_id=id;
     navigate(Page::station,"st.back");
+}
+void NativePane::open_link_edit(bool rename){
+    auto& a=menu.act;
+    if(!youtube)return;
+    std::string copied,url,current;
+    if(rename){
+        if(links.items.empty())return;
+        const auto& item=links.items[links.index];
+        url=item.first;
+        current=item.second==url?std::string{}:item.second;
+    }else{
+        copied=a.paste?a.paste():std::string{};
+        url=menu::link_url(copied);
+        if(url.empty()){
+            menu.message="Copy a YouTube, YouTube Music or SoundCloud link first.";
+            return;
+        }
+    }
+    cancel();
+    link_field=*field("station_name");
+    link_field.key=rename?"@link_rename":"@link_name";
+    link_field.label=rename?"Rename link":"Link name";
+    link_field.group="YouTube links";
+    link_field.kind="text";
+    link_field.choices.clear();
+    link_field.def=current;
+    link_field.low=link_field.high=0;
+    link_field.restart=false;
+    link_field.tier=Tier::regular;
+    link_field.description.clear();
+    link_field.note.clear();
+    pending_link=copied;link_target=url;link_current=current;
+    return_id=rename?"links.rename":"links.add";
+    menu.start_edit(link_field,4);
+    if(rename){menu.draft=current;menu.original=current;}
+    menu.capture=false;
+    navigate(Page::value,"save");
 }
 void NativePane::station_event(const std::string& id,int value){
     if(id=="st.back"){back();return;}
@@ -624,7 +669,7 @@ void NativePane::context_rows(){
         for(int i=start;i<std::min(total,start+library_window);++i){
             const auto& [key,name]=lib.items[i];
             action(title,"entry."+std::to_string(i),name.empty()?key:name,
-                std::to_string(i+1)+" / "+std::to_string(total)+"\n\n"+key+(youtube?"\n\nSelect to check the link or remove it.":"\n\nSelect to manage this song."));
+                std::to_string(i+1)+" / "+std::to_string(total)+"\n\n"+key+(youtube?"\n\nSelect to check, rename or remove it.":"\n\nSelect to manage this song."));
         }
         if(start+library_window<total)action(title,"next",youtube?"More links":"More songs","Show the next part of the list.");
         return;
@@ -643,6 +688,7 @@ void NativePane::context_rows(){
         action("Confirm removal","yes",youtube?"Remove link":"Move song",warning);
     }else{
         action(title,"list","Return to list",info);
+        if(youtube)action(title,"links.rename","Rename link","Set the name shown in this list. The link URL is kept as it is.",true);
         if(youtube)action(title,"links.retry","Retry link",info,status=="Failed");
         action(title,"item.remove",youtube?"Remove link...":"Remove song...",info);
     }
@@ -652,9 +698,12 @@ void NativePane::library_event(const std::string& id){
     auto& a=menu.act;
     if(id=="list" || id=="no"){back();return;}
     if(id=="files.folder" && a.folder)menu.message=a.folder();
-    if(id=="refresh" || id=="links.add"){
-        if(id=="links.add" && a.add)menu.message=a.add();
-        else menu.message="List refreshed.";
+    if(id=="links.add"){
+        open_link_edit(false);
+        return;
+    }
+    if(id=="refresh"){
+        menu.message="List refreshed.";
         load_library();
         navigate(Page::library,id);
     }
@@ -669,6 +718,10 @@ void NativePane::library_event(const std::string& id){
     }
     if(lib.items.empty())return;
     auto key=lib.items[lib.index].first;
+    if(id=="links.rename"){
+        open_link_edit(true);
+        return;
+    }
     if(id=="links.retry" && a.retry){menu.message=a.retry(key);status_due=0;}
     if(id=="item.remove"){
         if(!youtube && a.prepare_local_move)lib.move=a.prepare_local_move(key);
@@ -734,19 +787,32 @@ void NativePane::draft_rows(){
     const auto f=menu.spec;
     if(shortcut(*f)){binding_rows(*f);mark_input();return;}
     const std::string title=f->label;
-    if(f->key=="station_name" || f->key=="custom_logo" || f->key=="@station_name"){
+    if(f->key=="station_name" || f->key=="custom_logo" || f->key=="@station_name" ||
+       f->key=="@link_name" || f->key=="@link_rename"){
         const bool is_logo = f->key=="custom_logo";
+        const bool is_link = f->key=="@link_name" || f->key=="@link_rename";
+        const bool adding_link = f->key=="@link_name";
         const auto& name=menu.draft;
-        const auto detail=is_logo
-            ? "Type an image filename inside mods/.pengvin/data/custom-radio/ (e.g. logo.png), or leave blank for the built-in icon.\n\nEnter: Save\nEsc: Cancel\nBackspace: Delete a character\n\nNew file: "+
-              (name.empty()?std::string("(built-in icon)"):name)+"\nCurrent: "+(menu.original.empty()?std::string("(built-in icon)"):menu.original)+"\nDefault: "+f->def
-            : "Type a new name, paste one, or pick characters with Character and Insert character.\n\nEnter: Save\nEsc: Cancel\nBackspace: Delete a character\n\nNew name: "+
-              (name.empty()?std::string("(empty)"):name)+"\nCurrent: "+menu.original+"\nDefault: "+f->def;
-        action(title,"save",
-               is_logo ? (name.empty()?"Save (built-in icon)":"Save: "+name)
-                       : (name.empty()?"Enter a name":"Save: "+name),
-               detail);
-        if(f->key=="@station_name"){
+        std::string detail;
+        std::string save_label;
+        if(is_link){
+            detail=adding_link
+                ? "Type a name for the new link, or leave it blank to use its YouTube title.\n\nEnter: Add link\nEsc: Cancel\nBackspace: Delete a character\n\nNew name: "+
+                  (name.empty()?std::string("(empty)"):name)+"\nLink: "+link_target
+                : "Type a new name for this link, or leave it blank to remove its custom name.\n\nEnter: Save\nEsc: Cancel\nBackspace: Delete a character\n\nNew name: "+
+                  (name.empty()?std::string("(none)"):name)+"\nCurrent: "+(link_current.empty()?std::string("(none)"):link_current)+"\nLink: "+link_target;
+            save_label=name.empty() ? (adding_link?"Add without a name":"Remove name") : "Save: "+name;
+        }else if(is_logo){
+            detail="Type an image filename inside mods/.pengvin/data/custom-radio/ (e.g. logo.png), or leave blank for the built-in icon.\n\nEnter: Save\nEsc: Cancel\nBackspace: Delete a character\n\nNew file: "+
+                (name.empty()?std::string("(built-in icon)"):name)+"\nCurrent: "+(menu.original.empty()?std::string("(built-in icon)"):menu.original)+"\nDefault: "+f->def;
+            save_label=name.empty()?"Save (built-in icon)":"Save: "+name;
+        }else{
+            detail="Type a new name, paste one, or pick characters with Character and Insert character.\n\nEnter: Save\nEsc: Cancel\nBackspace: Delete a character\n\nNew name: "+
+                (name.empty()?std::string("(empty)"):name)+"\nCurrent: "+menu.original+"\nDefault: "+f->def;
+            save_label=name.empty()?"Enter a name":"Save: "+name;
+        }
+        action(title,"save",save_label,detail);
+        if(f->key=="@station_name" || is_link){
             add(current_tab,title,"picker","Character: "+picker_label(picker),detail,
                 NativeRow::choice,picker,backspace_key,true);
             action(title,"append","Insert character",detail);
@@ -836,6 +902,27 @@ void NativePane::draft_event(const std::string& id,int value){
             if(menu.visible())menu.go(4);
             menu.spec=nullptr;menu.draft.clear();return_id.clear();
             navigate(Page::station,"st.name");
+            return;
+        }
+        if(f->key=="@link_name" || f->key=="@link_rename"){
+            const bool adding=f->key=="@link_name";
+            std::string name=menu.draft;
+            const auto first=name.find_first_not_of(" \t"), last=name.find_last_not_of(" \t");
+            name=first==std::string::npos?std::string{}:name.substr(first,last-first+1);
+            std::string message;
+            if(adding){
+                if(menu.act.add_link)message=menu.act.add_link(pending_link,name);
+                else if(menu.act.add)message=menu.act.add();
+                else message="Links unavailable.";
+            }else{
+                message=menu.act.rename_link?menu.act.rename_link(link_target,name):"Links unavailable.";
+            }
+            menu.message=message;
+            menu.spec=nullptr;menu.draft.clear();return_id.clear();
+            pending_link.clear();link_target.clear();link_current.clear();
+            load_library();
+            if(!adding && !links.items.empty())navigate(Page::item,"links.rename");
+            else navigate(Page::library,adding?"links.add":"refresh");
             return;
         }
         menu.save();

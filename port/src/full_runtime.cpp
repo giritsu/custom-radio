@@ -339,9 +339,12 @@ struct Runtime {
     };
     int cached_source_station = -2;
     bool cached_source_visible = false;
+    bool source_name_dirty = false;
     std::string cached_lyric;
     bool cached_lyric_synced = false;
     bool station_name_synced = false;
+    std::string active_station;
+    bool active_station_synced = false;
     bool custom_logo_synced = false;
     uint64_t skip_request_ms = 0;
     bool custom_selected = false;
@@ -1950,6 +1953,17 @@ void Runtime::publish(const sr_state& state)
         custom_logo = wanted_logo;
         custom_logo_synced = true;
     }
+    // The metadata label belongs to the station you are listening to: Custom's own name on
+    // Custom, the station's name on a separate wheel station (upstream per-station names).
+    std::string wanted_station = g_cfg.station_name;
+    if (separate_stations && custom_selected) {
+        if (const ExtraStation* ex = extra_for_wheel(state.reserved)) wanted_station = ex->name;
+    }
+    const bool active_station_changed = !active_station_synced || active_station != wanted_station;
+    if (active_station_changed) {
+        active_station = wanted_station;
+        active_station_synced = true;
+    }
     const int current_engine_station = g_engine.station_index();
     const bool current_station_visible = current_engine_station >= 0 && !g_engine.station_off(current_engine_station);
     std::lock_guard lock(info_mutex);
@@ -1995,17 +2009,16 @@ void Runtime::publish(const sr_state& state)
         extra_playback_dirty = false;
     }
     if (station_changed) copy_text(playback.station, station_name);
+    if (active_station_changed) copy_text(playback.active_station, active_station);
     if (logo_changed) copy_text(playback.custom_logo, custom_logo);
-    if (current_engine_station != cached_source_station || current_station_visible != cached_source_visible) {
+    if (current_engine_station != cached_source_station || current_station_visible != cached_source_visible ||
+        source_name_dirty) {
         cached_source_station = current_engine_station;
         cached_source_visible = current_station_visible;
-        if (current_station_visible) {
-            const auto wide_source = g_engine.station_name(current_engine_station);
-            const std::string source_name = platform::narrow(wide_source);
-            copy_text(playback.source, source_name);
-        } else {
-            copy_text(playback.source, "");
-        }
+        source_name_dirty = false;
+        const std::string source_name = current_station_visible
+            ? platform::narrow(g_engine.station_name(current_engine_station)) : std::string();
+        copy_text(playback.source, source_name);
     }
     if (!cached_lyric_synced || lyric_line != cached_lyric) {
         cached_lyric = lyric_line;
@@ -2403,9 +2416,12 @@ void Runtime::init(std::string config_error)
     g_logging_enabled.store(g_cfg.logging, std::memory_order_release);
     station_name = g_cfg.station_name;
     custom_logo = g_cfg.custom_logo;
+    active_station = station_name;
     copy_text(playback.station, station_name);
+    copy_text(playback.active_station, active_station);
     copy_text(playback.custom_logo, custom_logo);
     station_name_synced = true;
+    active_station_synced = true;
     custom_logo_synced = true;
     build_sources();
     artwork.set_covers_dir(platform::path_text(data / "cache" / "covers"));
@@ -2588,6 +2604,27 @@ void Runtime::reconcile_youtube()
             const int index = static_cast<int>(std::distance(ids.begin(), found));
             slot_removed[index] = false;
             g_engine.set_station_off(index, !g_cfg.youtube);
+            const std::string old_name = platform::narrow(g_engine.station_name(index));
+            const std::string new_name = platform::narrow(station.name);
+            if (!new_name.empty() && new_name != old_name &&
+                g_engine.set_station_name(index, station.name)) {
+                source_name_dirty = true;
+                // An auto station folder follows the link's name unless you renamed it yourself
+                // in the Stations tab; a differently named station keeps its own name.
+                bool changed = false;
+                auto follow = [&](const std::string& dir, std::string& current) {
+                    if (dir.empty() || current != old_name || current == new_name) return;
+                    if (!fm::stations::write_key(std::filesystem::path(dir) / "station.ini", "name", new_name))
+                        return;
+                    current = new_name;
+                    changed = true;
+                };
+                for (auto& extra : extra_stations) {
+                    if (!extra.is_group) follow(extra.dir, extra.name);
+                    else for (auto& member : extra.members) follow(member.dir, member.name);
+                }
+                if (changed) sync_extra_stations();
+            }
             const auto tit = tracks.find(index);
             if (tit != tracks.end() && !tit->second.empty()) {
                 youtube_status[key] = "Ready";

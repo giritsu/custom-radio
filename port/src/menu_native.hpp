@@ -53,7 +53,8 @@ private:
     Page page=Page::root;
     bool youtube=false;
     std::string return_id,focus_id,station_id;
-    Field station_field;
+    std::string pending_link,link_target,link_current;
+    Field station_field,link_field;
     unsigned roots=0;
     void navigate(Page,std::string focus={});
     void back();
@@ -63,6 +64,7 @@ private:
     void library_event(const std::string&);
     void station_event(const std::string&, int);
     void open_station(const std::string&);
+    void open_link_edit(bool rename);
     void draft_rows();
     void binding_rows(const Field&);
     void mark_input();

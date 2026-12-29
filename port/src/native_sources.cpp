@@ -20,6 +20,74 @@ std::string lower(std::string text)
     for (char& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return text;
 }
+
+std::string clean_link_name(const std::string& raw)
+{
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (c == '\r' || c == '\n' || c == '\t') c = ' ';
+        if (c < 32 || c == 127) continue;
+        out += static_cast<char>(c);
+    }
+    const auto first = out.find_first_not_of(' ');
+    if (first == std::string::npos) return {};
+    const auto last = out.find_last_not_of(' ');
+    out = out.substr(first, last - first + 1);
+    while (!out.empty() && out.back() == '=') {
+        out.pop_back();
+        while (!out.empty() && out.back() == ' ') out.pop_back();
+    }
+    if (out.size() > 128) {
+        size_t end = 128;
+        while (end > 0 && end < out.size() && (static_cast<unsigned char>(out[end]) & 0xc0) == 0x80) --end;
+        out.resize(end);
+        while (!out.empty() && out.back() == ' ') out.pop_back();
+    }
+    return out;
+}
+
+// Rewrite the one youtube.txt line for this URL to carry (or clear) its name.
+std::string rewrite_link_name(const std::string& text, const std::string& key, const std::string& name)
+{
+    std::string out;
+    size_t pos = 0;
+    if (text.rfind("\xef\xbb\xbf", 0) == 0) {
+        out += "\xef\xbb\xbf";
+        pos = 3;
+    }
+    while (pos < text.size()) {
+        const size_t nl = text.find('\n', pos);
+        const size_t end = nl == std::string::npos ? text.size() : nl;
+        std::string line = text.substr(pos, end - pos);
+        std::string content = line;
+        const bool cr = !content.empty() && content.back() == '\r';
+        if (cr) content.pop_back();
+        const std::string found = menu::link_url(content);
+        if (!found.empty() && youtube_key(found) == key) {
+            const size_t h = content.find(found);
+            if (h == std::string::npos) {
+                out += line;
+            } else {
+                const std::string prefix = content.substr(0, h);
+                const auto ws = prefix.find_first_not_of(" \t");
+                const std::string indent = ws == std::string::npos ? std::string{} : prefix.substr(0, ws);
+                const std::string suffix = content.substr(h + found.size());
+                out += indent;
+                if (!name.empty()) out += name + " = ";
+                out += found;
+                out += suffix;
+                if (cr) out += '\r';
+            }
+        } else {
+            out += line;
+        }
+        if (nl == std::string::npos) break;
+        out += '\n';
+        pos = nl + 1;
+    }
+    return out;
+}
 } // namespace
 
 std::string youtube_key(const std::string& url)
@@ -76,7 +144,7 @@ std::vector<std::pair<std::string, std::string>> Sources::links() const
     return result;
 }
 
-std::string Sources::add_link(const std::string& copied)
+std::string Sources::add_link(const std::string& copied, const std::string& name)
 {
     const auto url = menu::link_url(copied);
     if (url.size() > 2048 || menu::youtube_identity(url).empty())
@@ -89,10 +157,27 @@ std::string Sources::add_link(const std::string& copied)
     std::string next = before;
     const char* eol = before.find('\n') == std::string::npos || before.find("\r\n") != std::string::npos ? "\r\n" : "\n";
     if (!next.empty() && next.back() != '\n') next += eol;
+    const auto clean = clean_link_name(name);
+    if (!clean.empty()) next += clean + " = ";
     next += url + eol;
     if (!menu::replace_file(links_path(), before, next, error)) return error;
     if (hooks_.links_changed) hooks_.links_changed();
     return "Link added. Checking it now.";
+}
+
+std::string Sources::rename_link(const std::string& url, const std::string& name)
+{
+    const auto normalized = menu::link_url(url);
+    if (normalized.empty()) return "This entry can be edited directly in youtube.txt.";
+    std::string before, error;
+    if (!menu::read_file(links_path(), before)) return "Could not load your YouTube links.";
+    const auto key = youtube_key(normalized);
+    const auto clean = clean_link_name(name);
+    const auto next = rewrite_link_name(before, key, clean);
+    if (next == before) return "This link has changed or was removed. Refresh the list.";
+    if (!menu::replace_file(links_path(), before, next, error)) return error;
+    if (hooks_.links_changed) hooks_.links_changed();
+    return clean.empty() ? "Link name cleared." : "Link name saved.";
 }
 
 std::string Sources::remove_link(const std::string& url)

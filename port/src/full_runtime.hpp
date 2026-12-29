@@ -36,6 +36,7 @@ struct PlaybackInfo {
     uint32_t place_music, wheel_cover, double_tap, club_lights, app_source, app_yours;
     char place_keep[128];
     char station[256];
+    char active_station[256];
     char source[256];
     char lyric[1024];
     char custom_logo[128];

@@ -367,8 +367,9 @@ fn sync_appearance(playback: &backend::PlaybackInfo) {
     let station = cstr_field(&playback.station);
     if !station.is_empty() {
         station_label::set_name(station);
-        metadata::set_station_name(station);
     }
+    let active = cstr_field(&playback.active_station);
+    metadata::set_station_name(if active.is_empty() { station } else { active });
     let count = (playback.extra_count as usize).min(playback.extra_hashes.len());
     for index in 0..count {
         let hash = playback.extra_hashes[index];

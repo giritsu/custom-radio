@@ -878,7 +878,17 @@ void RadioEngine::set_station_settings(int station, int volume, int shuffle)
 
 std::wstring RadioEngine::station_name(int i) const
 {
+    std::lock_guard<std::mutex> lk(name_mu_);
     return (i >= 0 && i < count()) ? stations_[i].name : L"";
+}
+
+bool RadioEngine::set_station_name(int i, std::wstring name)
+{
+    if (i < 0 || i >= count()) return false;
+    std::lock_guard<std::mutex> lk(name_mu_);
+    if (stations_[i].name == name) return false;
+    stations_[i].name = std::move(name);
+    return true;
 }
 
 void RadioEngine::publish_title(const std::string& text, const std::string& song, const std::string& artist,
@@ -1361,7 +1371,7 @@ void RadioEngine::worker()
             if (m.valid) {
                 order_pos = m.cur_pos;   // its song again, then on by the time it "played" meanwhile
                 back_s = m.played_s + (radio_s - m.at);
-                log_("custom-radio: radio clock: back on %s after %.0f s", narrow(stations_[st].name).c_str(), radio_s - m.at);
+                log_("custom-radio: radio clock: back on %s after %.0f s", narrow(station_name(st)).c_str(), radio_s - m.at);
             }
             m.valid = false;
         } else if (selecting && (shuffle_changed || latest != tracks)) {
@@ -1436,7 +1446,7 @@ void RadioEngine::worker()
                         std::vector<std::string> upcoming;
                         upcoming.reserve(order.size() - cur_pos);
                         for (size_t i = cur_pos; i < order.size(); ++i) upcoming.push_back((*tracks)[order[i]].id);
-                        yt_preload(narrow(s.name), upcoming);
+                        yt_preload(narrow(station_name(st)), upcoming);
                     }
                     if (SongCache* songs = server_songs(t.id)) {
                         src = open_server_song(*songs, t, [&] { return !quit_ && station_gen_.load() == gen && station_.load() == st; });
@@ -1479,7 +1489,7 @@ void RadioEngine::worker()
                     np_pos_ = 0;
                 }
             } else if (s.live_ffmpeg) {
-                auto live = std::make_unique<LiveSource>(s.url, narrow(s.name));
+                auto live = std::make_unique<LiveSource>(s.url, narrow(station_name(st)));
                 if (live->rate) src = std::move(live);
             } else {
                 src = open_stream(s.url, log_, &station_gen_, gen);
@@ -1499,7 +1509,7 @@ void RadioEngine::worker()
                         publish_title("No songs yet: put music in the music folder", "No songs yet", "");
                     }
                 } else if (fail_streak == 1 || fail_streak % 10 == 0)
-                    log_("custom-radio: station '%s' unavailable, retrying", narrow(s.name).c_str());
+                    log_("custom-radio: station '%s' unavailable, retrying", narrow(station_name(st)).c_str());
                 for (int i = 0; i < 60 && !quit_ && station_gen_.load() == gen && station_.load() == st; ++i) platform::sleep_ms(50);
                 src_gen = -1;
                 continue;
@@ -1568,7 +1578,7 @@ void RadioEngine::worker()
                 if (lev_known) log_("level: %s: %s, gain %+.1f dB", src->title.c_str(), why.c_str(), db);
                 else log_("level: %s: %s", src->title.c_str(), why.c_str());
             }
-            log_("custom-radio: [%s] %s", narrow(s.name).c_str(), src->title.c_str());
+            log_("custom-radio: [%s] %s", narrow(station_name(st)).c_str(), src->title.c_str());
             src->title_changed = false;
             publish_title(src->title, src->song, src->artist, src->file);
             // Through the game the PC's sound device isn't needed: a device that can't open doesn't stop Custom.
@@ -1696,7 +1706,7 @@ void RadioEngine::worker()
         if (xfade.active()) xfade.mix(buf, got, src->rate);
         if (src->title_changed) {
             src->title_changed = false;
-            log_("custom-radio: [%s] %s", narrow(stations_[src_station].name).c_str(), src->title.c_str());
+            log_("custom-radio: [%s] %s", narrow(station_name(src_station)).c_str(), src->title.c_str());
             publish_title(src->title, src->song, src->artist, src->file);
         }
         if (got > 0) {
@@ -1729,7 +1739,7 @@ void RadioEngine::worker()
                 log_(url.rfind("plex:", 0) == 0 || url.rfind("subsonic:", 0) == 0
                          ? "custom-radio: [%s] %s didn't play (the file from the server couldn't be read)"
                          : "custom-radio: [%s] %s didn't play (YouTube refused it, or it's unavailable)",
-                     narrow(stations_[src_station].name).c_str(), src->title.c_str());
+                     narrow(station_name(src_station)).c_str(), src->title.c_str());
                 if (++yt_fails % 5 == 0) {
                     log_("custom-radio: %d songs in a row didn't play; waiting 10 s", yt_fails);
                     for (int i = 0; i < 200 && !quit_ && station_gen_.load() == src_gen && station_.load() == src_station; ++i)

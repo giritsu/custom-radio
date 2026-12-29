@@ -19,6 +19,8 @@ struct Actions {
     std::function<bool(std::map<std::string, std::string> &)> load;
     std::function<std::string(const Field &, const std::string &, const std::string &)> save; // empty = success
     std::function<std::string()> folder, add, paste;
+    std::function<std::string(const std::string &copied, const std::string &name)> add_link;
+    std::function<std::string(const std::string &url, const std::string &name)> rename_link;
     std::function<std::vector<std::pair<std::string,std::string>>()> local_files; // relative path, file name
     std::function<LocalMove(const std::string&)> prepare_local_move;
     std::function<std::vector<std::pair<std::string, std::string>>()> links; // URL, label

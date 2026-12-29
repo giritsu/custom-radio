@@ -144,6 +144,8 @@ public:
     int          add_station(Station s);
     static constexpr int kMaxLibraryStations=156, kMaxStations=kMaxLibraryStations+4; // Spotify, Apple Music, TIDAL and Media app each have a slot
     std::wstring station_name(int i) const;
+    // Rename an existing source (youtube.txt names): safe while the worker runs.
+    bool         set_station_name(int i, std::wstring name);
     std::string  station_url(int i) const { return (i >= 0 && i < count()) ? stations_[i].url : std::string(); }
     // Takes a source off Custom (or puts it back), e.g. a link removed from youtube.txt while the game
     // runs. Its place stays (indices don't move); switching sources skips it. Taking off the source that
@@ -182,6 +184,7 @@ private:
     std::vector<Station> stations_;
     std::atomic<int> nst_{0};
     std::mutex add_mu_;
+    mutable std::mutex name_mu_;
     int count() const { return nst_.load(std::memory_order_acquire); }
     std::vector<std::wstring> files_;        // worker thread only (after start)
     mutable std::mutex files_mu_;
