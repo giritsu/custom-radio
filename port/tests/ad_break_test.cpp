@@ -114,6 +114,46 @@ static void leaves_station_or_cancels()
     CHECK(g.songs_only);
 }
 
+static void on_air_cancel_releases()
+{
+    FakeGame g;
+    AdBreak b(17);
+    b.set_actions(g.actions());
+    b.set_chance(100);
+    b.tick(0.016, true, 99.2, 100.0, 1, true);
+    g.item = 0x300;
+    g.length = 60.f;
+    b.tick(0.02, true, 99.2, 100.0, 1, true);
+    CHECK(b.state() == AdBreak::State::on_air);
+    b.cancel();
+    CHECK(b.state() == AdBreak::State::idle);
+    CHECK(!g.hold);
+    CHECK(g.songs_only);
+}
+
+static void on_air_times_out()
+{
+    FakeGame g;
+    AdBreak b(13);
+    b.set_actions(g.actions());
+    b.set_chance(100);
+    b.tick(0.016, true, 99.2, 100.0, 1, true);
+    g.item = 0x300;
+    g.length = 60.f;
+    b.tick(0.02, true, 99.2, 100.0, 1, true);
+    CHECK(b.state() == AdBreak::State::on_air);
+    // Keep the same item hash for longer than any advert/news item can run.
+    for (int i = 0; i < 700 && b.state() == AdBreak::State::on_air; ++i)
+        b.tick(0.25, true, 0.0, 0.0, 1, true);
+    CHECK(b.state() == AdBreak::State::back);
+    CHECK(!g.hold);
+    CHECK(g.logs.back().find("timed out") != std::string::npos);
+    g.length = 140.f;
+    g.heard = true;
+    for (int i = 0; i < 5 && b.state() != AdBreak::State::idle; ++i) b.tick(0.05, true, 0.0, 0.0, 1, true);
+    CHECK(b.state() == AdBreak::State::idle);
+}
+
 static void rolls_once_per_song_and_respects_chance()
 {
     FakeGame g;
@@ -141,6 +181,8 @@ int main()
     success_flow();
     no_item_found_releases();
     leaves_station_or_cancels();
+    on_air_cancel_releases();
+    on_air_times_out();
     rolls_once_per_song_and_respects_chance();
     if (failures) {
         std::fprintf(stderr, "ad break: %d failure(s)\n", failures);

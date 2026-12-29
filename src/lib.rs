@@ -29,7 +29,8 @@ pub const WKTT_KEY: u32 = 0x8AA15692;
 pub static HOOK_GATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 use audio::Audio;
 use backend::{
-    CALL, CINEMATIC, DIALOGUE, FOCUSED, INTERIOR, PAUSED, POWERED, SELECTED, State, VALID, Vec3, now,
+    CALL, CINEMATIC, DIALOGUE, FOCUSED, INTERIOR, PAUSED, POWERED, SELECTED, State, VALID, Vec3,
+    now,
 };
 use pengvin_mod::{hooks::Hooks, overlay::Overlay};
 use services::{LIFETIME, Services};

@@ -204,10 +204,7 @@ pub fn tick(
     // not the selected station or the radio is off. `interior` isn't usable here: it is only 1
     // while Custom itself is tuned in.
     let vehicle = source.and_then(|src| {
-        (src.valid != 0
-            && src.kind == 0
-            && src.no_radio_vehicle == 0
-            && (src.lo | src.hi) != 0)
+        (src.valid != 0 && src.kind == 0 && src.no_radio_vehicle == 0 && (src.lo | src.hi) != 0)
             .then_some((src.lo, src.hi))
     });
     let on_target = source.is_some_and(|src| {
@@ -246,9 +243,7 @@ pub fn tick(
         let (_, tune_hash) = resolve(s);
         if tune_hash == 0 {
             MACHINE.with(|machine| machine.borrow_mut().broken = true);
-            if !LOGGED.swap(true, Ordering::AcqRel)
-                && crate::entry::logging_enabled()
-            {
+            if !LOGGED.swap(true, Ordering::AcqRel) && crate::entry::logging_enabled() {
                 s.host
                     .log("Custom Radio: double-tap Right: the tune native is not available");
             }
@@ -257,7 +252,10 @@ pub fn tick(
         match s.native(tune_hash, &[lo, hi, target_hash, 1, 0]) {
             Some(result) => {
                 if (result[0] & 0xff) != 0 {
-                    log(s, "custom-radio: double-tap Right: tune target requested (ok)");
+                    log(
+                        s,
+                        "custom-radio: double-tap Right: tune target requested (ok)",
+                    );
                 } else {
                     log(s, "custom-radio: double-tap Right: the game said no");
                 }
@@ -300,10 +298,24 @@ mod tests {
         assert_eq!(machine.tick(base(3100)), Action::None);
 
         // One tap is only the first tap; the second within 350 ms starts the pending tune.
-        assert_eq!(machine.tick(Input { now_ms: 3200, pad: XI_DPAD_RIGHT, ..base(3200) }), Action::None);
+        assert_eq!(
+            machine.tick(Input {
+                now_ms: 3200,
+                pad: XI_DPAD_RIGHT,
+                ..base(3200)
+            }),
+            Action::None
+        );
         assert_eq!(machine.tick(base(3250)), Action::None);
-        assert_eq!(machine.tick(Input { now_ms: 3300, pad: XI_DPAD_RIGHT, ..base(3300) }), Action::None);
-        assert!(machine.pending());   // waiting for the next tick to check IS_RADIO_RETUNING
+        assert_eq!(
+            machine.tick(Input {
+                now_ms: 3300,
+                pad: XI_DPAD_RIGHT,
+                ..base(3300)
+            }),
+            Action::None
+        );
+        assert!(machine.pending()); // waiting for the next tick to check IS_RADIO_RETUNING
 
         // Safe conditions hold from the next tick; 0.4 s later the car is tuned.
         assert_eq!(machine.tick(base(3350)), Action::None);
@@ -311,8 +323,22 @@ mod tests {
         assert_eq!(machine.tick(base(3760)), Action::Tune(10, 20));
 
         // A combo with another button is not a double-tap.
-        assert_eq!(machine.tick(Input { now_ms: 5000, pad: XI_DPAD_RIGHT | 0x1000, ..base(5000) }), Action::None);
-        assert_eq!(machine.tick(Input { now_ms: 5100, pad: XI_DPAD_RIGHT | 0x1000, ..base(5100) }), Action::None);
+        assert_eq!(
+            machine.tick(Input {
+                now_ms: 5000,
+                pad: XI_DPAD_RIGHT | 0x1000,
+                ..base(5000)
+            }),
+            Action::None
+        );
+        assert_eq!(
+            machine.tick(Input {
+                now_ms: 5100,
+                pad: XI_DPAD_RIGHT | 0x1000,
+                ..base(5100)
+            }),
+            Action::None
+        );
         assert!(!machine.pending());
     }
 
@@ -321,20 +347,83 @@ mod tests {
         let mut machine = Machine::default();
         assert_eq!(machine.tick(base(1000)), Action::None);
         assert_eq!(machine.tick(base(3100)), Action::None);
-        assert_eq!(machine.tick(Input { now_ms: 3200, pad: XI_DPAD_RIGHT, ..base(3200) }), Action::None);
-        assert_eq!(machine.tick(Input { now_ms: 3300, pad: XI_DPAD_RIGHT, ..base(3300) }), Action::None);
+        assert_eq!(
+            machine.tick(Input {
+                now_ms: 3200,
+                pad: XI_DPAD_RIGHT,
+                ..base(3200)
+            }),
+            Action::None
+        );
+        assert_eq!(
+            machine.tick(Input {
+                now_ms: 3300,
+                pad: XI_DPAD_RIGHT,
+                ..base(3300)
+            }),
+            Action::None
+        );
         // Retuning keeps resetting the safe window.
-        assert_eq!(machine.tick(Input { now_ms: 3400, retuning: true, ..base(3400) }), Action::None);
-        assert_eq!(machine.tick(Input { now_ms: 3900, retuning: true, ..base(3900) }), Action::None);
+        assert_eq!(
+            machine.tick(Input {
+                now_ms: 3400,
+                retuning: true,
+                ..base(3400)
+            }),
+            Action::None
+        );
+        assert_eq!(
+            machine.tick(Input {
+                now_ms: 3900,
+                retuning: true,
+                ..base(3900)
+            }),
+            Action::None
+        );
         // Already on Custom cancels the gesture.
-        assert_eq!(machine.tick(Input { now_ms: 4000, on_custom: true, ..base(4000) }), Action::None);
+        assert_eq!(
+            machine.tick(Input {
+                now_ms: 4000,
+                on_custom: true,
+                ..base(4000)
+            }),
+            Action::None
+        );
         assert!(!machine.pending());
 
         // Leaving the car drops a pending tune after the 1.5 s window.
-        assert_eq!(machine.tick(Input { now_ms: 4200, pad: XI_DPAD_RIGHT, ..base(4200) }), Action::None);
-        assert_eq!(machine.tick(Input { now_ms: 4300, pad: XI_DPAD_RIGHT, ..base(4300) }), Action::None);
-        assert_eq!(machine.tick(Input { now_ms: 4400, vehicle: None, ..base(4400) }), Action::None);
-        assert_eq!(machine.tick(Input { now_ms: 6000, vehicle: None, ..base(6000) }), Action::None);
+        assert_eq!(
+            machine.tick(Input {
+                now_ms: 4200,
+                pad: XI_DPAD_RIGHT,
+                ..base(4200)
+            }),
+            Action::None
+        );
+        assert_eq!(
+            machine.tick(Input {
+                now_ms: 4300,
+                pad: XI_DPAD_RIGHT,
+                ..base(4300)
+            }),
+            Action::None
+        );
+        assert_eq!(
+            machine.tick(Input {
+                now_ms: 4400,
+                vehicle: None,
+                ..base(4400)
+            }),
+            Action::None
+        );
+        assert_eq!(
+            machine.tick(Input {
+                now_ms: 6000,
+                vehicle: None,
+                ..base(6000)
+            }),
+            Action::None
+        );
         assert!(!machine.pending());
     }
 }

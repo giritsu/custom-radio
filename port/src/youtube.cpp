@@ -459,7 +459,8 @@ bool ensure_tools()
                             L"deno", "deno");
     }
     if (ok && get_ffmpeg_path().empty()) {
-        L("youtube: ffmpeg is required; install the distribution's ffmpeg package");
+        L("youtube: ffmpeg is required; install ffmpeg or place it in %s",
+          platform::narrow(g_tools).c_str());
         ok = false;
     }
     if (ok && had_ytdlp && g_cfg.auto_update) {
@@ -1241,12 +1242,19 @@ bool PcmProcess::start(const std::string& input, double start_seconds, bool is_p
     stop();
     std::string ffmpeg_bin = get_ffmpeg_path();
     if (ffmpeg_bin.empty()) {
+        const fs::path local = tool_path("ffmpeg");
+        if (executable(local)) {
+            ffmpeg_bin = local.string();
+            set_ffmpeg_path(ffmpeg_bin);
+        }
+    }
+    if (ffmpeg_bin.empty()) {
         ffmpeg_bin = on_path("ffmpeg");
         if (!ffmpeg_bin.empty()) set_ffmpeg_path(ffmpeg_bin);
     }
     if (ffmpeg_bin.empty()) {
         static std::atomic<int> told{0};
-        if (told++ < 3) L("youtube: ffmpeg is not available (install ffmpeg or enable the tools download)");
+        if (told++ < 3) L("youtube: ffmpeg is not available (install ffmpeg or place ffmpeg in the mod's tools folder)");
         return false;
     }
     int output[2], input_pipe[2] = {-1, -1}, error_pipe[2] = {-1, -1};
@@ -1315,6 +1323,7 @@ bool PcmProcess::start(const std::string& input, double start_seconds, bool is_p
         if (flags >= 0) fcntl(state->err_fd, F_SETFL, flags | O_NONBLOCK);
         state_ = state.release();
         started_ms_ = platform::ticks();
+        last_audio_ms_ = started_ms_;
         has_sound_ = false;
         return true;
     }
@@ -1355,6 +1364,7 @@ bool PcmProcess::start(const std::string& input, double start_seconds, bool is_p
     state->fd = output[0];
     state_ = state.release();
     started_ms_ = platform::ticks();
+    last_audio_ms_ = started_ms_;
     has_sound_ = false;
     return true;
 }
@@ -1385,12 +1395,16 @@ bool PcmProcess::ready_stream(size_t frames)
     if (!state) return true;
     drain_ffmpeg_errors(state);
     int available = 0;
-    if (ioctl(state->fd, FIONREAD, &available) != 0 ||
-        available >= static_cast<int>(std::min<size_t>(frames, 1u << 20) * 4) || reap_ffmpeg(state))
+    const bool have_available = ioctl(state->fd, FIONREAD, &available) == 0;
+    if (!have_available || available >= static_cast<int>(std::min<size_t>(frames, 1u << 20) * 4) ||
+        reap_ffmpeg(state))
         return true;
+    if (available > 0) last_audio_ms_ = platform::ticks();
     pollfd pfd{state->fd, POLLIN, 0};
-    if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) return true;
-    if (platform::ticks() - started_ms_ > 60000) {
+    const int ready = poll(&pfd, 1, 0);
+    if (ready > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) return true;
+    if (ready > 0 && (pfd.revents & POLLIN)) last_audio_ms_ = platform::ticks();
+    if (platform::ticks() - last_audio_ms_ > 60000) {
         L("custom-radio: live stream produced no audio for a minute, reconnecting");
         stop();
         return true;
@@ -1403,10 +1417,12 @@ bool PcmProcess::discard(uint64_t& frames)
     auto* state = static_cast<PcmState*>(state_);
     if (!state) { frames = 0; return false; }
     char buffer[65536];
+    drain_ffmpeg_errors(state);
     while (frames) {
         int available = 0;
         if (ioctl(state->fd, FIONREAD, &available) != 0) { frames = 0; return false; }
         if (available < 4) {
+            drain_ffmpeg_errors(state);
             pollfd pfd{state->fd, POLLIN, 0};
             if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) {
                 // Writer closed the pipe with no full frame left (EOF).
@@ -1427,6 +1443,8 @@ bool PcmProcess::discard(uint64_t& frames)
             return false;
         }
         has_sound_ = true;
+        last_audio_ms_ = platform::ticks();
+        drain_ffmpeg_errors(state);
         frames -= std::min<uint64_t>(frames, got / 4);
     }
     return true;
@@ -1440,13 +1458,26 @@ size_t PcmProcess::read(int16_t* out, size_t frames)
     const size_t wanted = frames * 4;
     size_t got = 0;
     while (got < wanted) {
+        drain_ffmpeg_errors(state);
+        pollfd fds[2] = {{state->fd, POLLIN | POLLHUP | POLLERR, 0},
+                         {state->err_fd, POLLIN | POLLHUP | POLLERR, 0}};
+        const int ready = poll(fds, 2, 100);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (ready == 0) continue;
+        if (fds[1].revents) drain_ffmpeg_errors(state);
+        if (!(fds[0].revents & (POLLIN | POLLHUP | POLLERR))) continue;
         const ssize_t n = ::read(state->fd, bytes + got, wanted - got);
         if (n > 0) { got += static_cast<size_t>(n); continue; }
         if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
         break;
     }
     if (got) {
         has_sound_ = true;
+        last_audio_ms_ = platform::ticks();
         state->frames_read += got / 4;
     } else if (state->frames_read == 0) {
         tell_no_sound(state);

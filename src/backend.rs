@@ -476,9 +476,15 @@ pub fn tracks(runtime: usize, rows: &mut [TrackRow]) -> (TrackListHeader, usize)
         unsafe { radio_adapter_tracks(runtime as *mut _, std::ptr::null_mut(), 0, &mut header) };
         return (header, 0);
     }
-    let count =
-        unsafe { radio_adapter_tracks(runtime as *mut _, rows.as_mut_ptr(), rows.len(), &mut header) }
-            .min(rows.len());
+    let count = unsafe {
+        radio_adapter_tracks(
+            runtime as *mut _,
+            rows.as_mut_ptr(),
+            rows.len(),
+            &mut header,
+        )
+    }
+    .min(rows.len());
     (header, count)
 }
 

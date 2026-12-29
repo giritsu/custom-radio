@@ -97,10 +97,8 @@ impl Services {
 
     pub fn native(&self, hash: u64, args: &[u64]) -> Option<[u64; 4]> {
         let mut results = [0u64; 4];
-        unsafe {
-            (self.natives.invoke)(hash, args.as_ptr(), args.len(), results.as_mut_ptr(), 4)
-        }
-        .then_some(results)
+        unsafe { (self.natives.invoke)(hash, args.as_ptr(), args.len(), results.as_mut_ptr(), 4) }
+            .then_some(results)
     }
 
     pub fn ptr(&self, address: usize) -> Option<usize> {

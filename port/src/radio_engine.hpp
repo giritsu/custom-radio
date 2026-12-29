@@ -91,6 +91,7 @@ public:
     // Real parked Spotify speaker (#124): play the captured Spotify ring through the local spatial
     // output while the car is parked. The game's own readers of the ring are muted by game_audio.
     void set_parked_speaker(bool on) { parked_speaker_.store(on, std::memory_order_relaxed); }
+    bool parked_speaker_active() const { return parked_speaker_.load(std::memory_order_relaxed); }
     // Spotify speech/call/cutscene ducking factor (1 = normal, 0 = silent), applied only to Spotify.
     void set_spotify_dialogue_gain(float gain) {
         spotify_dialogue_.store(std::clamp(gain, 0.0f, 1.0f), std::memory_order_relaxed);

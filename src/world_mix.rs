@@ -21,22 +21,22 @@ const ANY_STATION_HASH: u32 = 0xebe23568;
 // radio the pickers are choosing for (upstream world_mix.cpp, PR #137).
 const TUNE_RVA: usize = 0x2432680;
 const TUNE_BYTES: [u8; 9] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28];
-const RADIO_RVA: usize = 0xab5cdf8;      // -> the game's radio object
-const RADIO_YOUR_CAR: usize = 0xf90;     // in it: the vehicle you are in, driving or not
-const EMITTER_OWNER: usize = 0x3e8;      // in a radio's emitter: the car or object it belongs to
+const RADIO_RVA: usize = 0xab5cdf8; // -> the game's radio object
+const RADIO_YOUR_CAR: usize = 0xf90; // in it: the vehicle you are in, driving or not
+const EMITTER_OWNER: usize = 0x3e8; // in a radio's emitter: the car or object it belongs to
 const ENTITY_TYPE: usize = 0x30;
 const ENTITY_FLAGS: usize = 0xe8;
 const TYPE_VEHICLE: u8 = 2;
 const OWNED_MASK: u32 = 0x380000;
-const OWNED_MISSION: u32 = 0x180000;     // as IS_ENTITY_A_MISSION_ENTITY reads them
-const MISSION_RUNNING_RVA: usize = 0x9e40e38;   // 1 while a mission runs (MISC::SET_MISSION_FLAG)
+const OWNED_MISSION: u32 = 0x180000; // as IS_ENTITY_A_MISSION_ENTITY reads them
+const MISSION_RUNNING_RVA: usize = 0x9e40e38; // 1 while a mission runs (MISC::SET_MISSION_FLAG)
 // Where a pick returns to when a script asked for it: the car command, and the same for an object and a place.
 const SCRIPT_CAR_RVA: usize = 0x4c0e4e6;
 const SCRIPT_OBJECT_RVA: usize = 0x4c0e493;
 const SCRIPT_PLACE_RVA: usize = 0x4c0e59f;
-const YOUR_CAR_HIDDEN_RVA: usize = 0x1905e26;   // your car was on a hidden station: another one for it
-const MUD_CLUB_HASH: u32 = 0xfd094486;          // radio_mudclub, Thrillbilly Mud Club Radio
-const ST_ASSET: usize = 0x360;                  // a station's asset pointer; its name hash is at asset + 8
+const YOUR_CAR_HIDDEN_RVA: usize = 0x1905e26; // your car was on a hidden station: another one for it
+const MUD_CLUB_HASH: u32 = 0xfd094486; // radio_mudclub, Thrillbilly Mud Club Radio
+const ST_ASSET: usize = 0x360; // a station's asset pointer; its name hash is at asset + 8
 // Places with one fixed station (clubs, bars, shops): place_pick, its speakers and interiors (#146/#166).
 const PLACE_RVA: usize = 0x7abb80;
 const PLACE_BYTES: [u8; 9] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x48];
@@ -143,10 +143,10 @@ pub(crate) fn is_custom_station(station: u64) -> bool {
 // chance; your car, a mission's car and a radio a script tunes keep the game's station.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct WorldPick {
-    script: bool,  // a mission script tunes this radio
-    car: bool,     // a vehicle's radio (else a shop's, a bar's, a radio standing somewhere)
-    yours: bool,   // the car you are in, driving or not
-    mission: bool, // a mission is running, and a script created this car or took it over
+    script: bool,     // a mission script tunes this radio
+    car: bool,        // a vehicle's radio (else a shop's, a bar's, a radio standing somewhere)
+    yours: bool,      // the car you are in, driving or not
+    mission: bool,    // a mission is running, and a script created this car or took it over
     open_place: bool, // a club/bar/shop whose fixed music place_music=1 may change (no mission running)
 }
 
@@ -327,7 +327,8 @@ unsafe extern "C" fn before_tune(_user: usize, regs: *mut Regs) {
         pick.script = args.ret.wrapping_sub(base as u64) == SCRIPT_CAR_RVA as u64;
         let emitter = args.rcx as usize;
         if let Some(owner) = rd_u64(emitter.wrapping_add(EMITTER_OWNER)) {
-            if owner != 0 && rd_u8((owner as usize).wrapping_add(ENTITY_TYPE)) == Some(TYPE_VEHICLE) {
+            if owner != 0 && rd_u8((owner as usize).wrapping_add(ENTITY_TYPE)) == Some(TYPE_VEHICLE)
+            {
                 pick.car = true;
                 if let Some(radio) = rd_u64(base.wrapping_add(RADIO_RVA)) {
                     pick.yours = radio != 0
@@ -352,7 +353,9 @@ unsafe extern "C" fn before_tune(_user: usize, regs: *mut Regs) {
 }
 
 unsafe extern "C" fn after_tune(_user: usize, _regs: *mut Regs) {
-    let previous = PICK_STACK.with(|stack| stack.borrow_mut().pop()).unwrap_or_default();
+    let previous = PICK_STACK
+        .with(|stack| stack.borrow_mut().pop())
+        .unwrap_or_default();
     CURRENT_PICK.with(|current| current.set(previous));
 }
 
@@ -446,12 +449,21 @@ fn apply_station(station: u64, who: u64, what: u64, place: bool, whose: WorldPic
     // A stock station: Custom (world mode any) and any ready extra station with world mode any
     // get their own roll. Custom keeps its original roll key so its behaviour is unchanged.
     let custom_share = share_for(place);
-    if mode == MODE_ANY && custom_ok() && custom_share > 0 && roll(pick_key(who, what, station), custom_share) {
+    if mode == MODE_ANY
+        && custom_ok()
+        && custom_share > 0
+        && roll(pick_key(who, what, station), custom_share)
+    {
         return custom;
     }
     for e in extras.items[..extras.count].iter() {
-        if !e.ready || e.mode != MODE_ANY || e.share <= 0 || e.object == 0 || e.object == station ||
-            e.object == custom {
+        if !e.ready
+            || e.mode != MODE_ANY
+            || e.share <= 0
+            || e.object == 0
+            || e.object == station
+            || e.object == custom
+        {
             continue;
         }
         let key = pick_key(who, what, station) ^ mix64(e.hash as u64);
@@ -463,7 +475,10 @@ fn apply_station(station: u64, who: u64, what: u64, place: bool, whose: WorldPic
 }
 
 fn is_our_extra(station: u64, extras: &ExtraWorlds) -> bool {
-    station != 0 && extras.items[..extras.count].iter().any(|e| e.object == station)
+    station != 0
+        && extras.items[..extras.count]
+            .iter()
+            .any(|e| e.object == station)
 }
 
 fn apply_policy(regs: *mut Regs, who: u64, what: u64, place: bool, whose: WorldPick) {
@@ -587,10 +602,12 @@ unsafe extern "C" fn before_picker(_user: usize, regs: *mut Regs) {
 }
 
 fn pop_picker(regs: *mut Regs) -> (u64, u64) {
-    CALLS.with(|calls| calls.borrow_mut().pop()).unwrap_or_else(|| {
-        let args = unsafe { &*regs };
-        (args.ret, 0)
-    })
+    CALLS
+        .with(|calls| calls.borrow_mut().pop())
+        .unwrap_or_else(|| {
+            let args = unsafe { &*regs };
+            (args.ret, 0)
+        })
 }
 
 fn enter_place() {
@@ -612,7 +629,9 @@ fn enter_place() {
 
 fn leave_place() -> InPlace {
     let done = CURRENT_PLACE.with(|place| place.get());
-    let before = PLACE_STACK.with(|stack| stack.borrow_mut().pop()).unwrap_or_default();
+    let before = PLACE_STACK
+        .with(|stack| stack.borrow_mut().pop())
+        .unwrap_or_default();
     CURRENT_PLACE.with(|place| place.set(before));
     done
 }
@@ -682,7 +701,11 @@ unsafe extern "C" fn after_place(_user: usize, regs: *mut Regs) {
     }
     let was = station_hash(st);
     if let Some(how) = done.how {
-        let offset = if how == "list" { PLACE_LIST } else { PLACE_GENRE };
+        let offset = if how == "list" {
+            PLACE_LIST
+        } else {
+            PLACE_GENRE
+        };
         let id = rd_u32(settings.wrapping_add(offset)).unwrap_or(0) as u64;
         say_place(how, id, was, was, true);
         return;
@@ -728,8 +751,17 @@ unsafe extern "C" fn before_speaker(_user: usize, regs: *mut Regs) {
 
 unsafe extern "C" fn after_speaker(_user: usize, regs: *mut Regs) {
     let done = leave_place();
-    let id = SPEAKER_CALLS.with(|calls| calls.borrow_mut().pop()).unwrap_or(0);
-    speaker_after(regs, done, id, SPEAKER_RVA, "speaker", "speaker with a list");
+    let id = SPEAKER_CALLS
+        .with(|calls| calls.borrow_mut().pop())
+        .unwrap_or(0);
+    speaker_after(
+        regs,
+        done,
+        id,
+        SPEAKER_RVA,
+        "speaker",
+        "speaker with a list",
+    );
 }
 
 unsafe extern "C" fn before_room(_user: usize, regs: *mut Regs) {
@@ -746,7 +778,9 @@ unsafe extern "C" fn before_room(_user: usize, regs: *mut Regs) {
 
 unsafe extern "C" fn after_room(_user: usize, regs: *mut Regs) {
     let done = leave_place();
-    let id = ROOM_CALLS.with(|calls| calls.borrow_mut().pop()).unwrap_or(0);
+    let id = ROOM_CALLS
+        .with(|calls| calls.borrow_mut().pop())
+        .unwrap_or(0);
     speaker_after(regs, done, id, ROOM_RVA, "interior", "interior with a list");
 }
 
@@ -781,7 +815,7 @@ unsafe extern "C" fn after_list(_user: usize, regs: *mut Regs) {
             return;
         }
         if from == SCRIPT_OBJECT_RVA as u64 {
-            whose.script = true;   // a script tunes a thing or a person: the game's station stays
+            whose.script = true; // a script tunes a thing or a person: the game's station stays
         }
         if from == YOUR_CAR_HIDDEN_RVA as u64 {
             whose.car = true;
@@ -797,9 +831,11 @@ unsafe extern "C" fn after_hash(_user: usize, regs: *mut Regs) {
     let hash = what & 0xffff_ffff;
     let st = unsafe { (*regs).rax };
     let base = BASE.load(Ordering::Acquire);
-    if st != 0 && hash != ANY_STATION_HASH as u64 && base != 0 &&
-        who.wrapping_sub(base as u64) == OVERRIDE_STATION_RVA as u64 &&
-        override_of_a_place(regs)
+    if st != 0
+        && hash != ANY_STATION_HASH as u64
+        && base != 0
+        && who.wrapping_sub(base as u64) == OVERRIDE_STATION_RVA as u64
+        && override_of_a_place(regs)
     {
         let now = place_pick(st, OVERRIDE_PLACE_RVA as u64, hash);
         say_place(
@@ -929,9 +965,9 @@ pub fn stage(services: &Services, hooks: &Hooks) -> bool {
                 if room_ok { "ready" } else { "unavailable" },
             ));
         } else {
-            services
-                .host
-                .log("Custom Radio: place music hooks unavailable; clubs and shops keep their stations");
+            services.host.log(
+                "Custom Radio: place music hooks unavailable; clubs and shops keep their stations",
+            );
         }
     } else {
         HOOKED.store(false, Ordering::Release);
@@ -1017,7 +1053,10 @@ pub fn sync_playback(runtime: *mut std::ffi::c_void, playback: &backend::Playbac
     if next_custom != prev_custom {
         FALLBACK_CAR.store(0, Ordering::Release);
         FALLBACK_PLACE.store(0, Ordering::Release);
-        PLACE_ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        PLACE_ANSWERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }
 
@@ -1037,16 +1076,25 @@ pub fn shutdown() {
         extras.items = [EMPTY_EXTRA; EXTRA_MAX];
     }
     KEEP_N.store(0, Ordering::Release);
-    PLACE_ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    PLACES_SAID.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    PLACE_ANSWERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    PLACES_SAID
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn before_picker_preserves_clobbered_rdx_and_substitutes_fallback_station() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         HOOKED.store(true, Ordering::Release);
         MODE.store(MODE_NONE, Ordering::Release);
         CUSTOM.store(0xCAFE_0001, Ordering::Release);
@@ -1092,30 +1140,79 @@ mod tests {
         PLACE_SHARE.store(-1, Ordering::Release);
         let mut regs = Regs::default();
         regs.rax = 0x570C_0001;
-        apply_policy(&mut regs as *mut Regs, 0x1000, 0x2000, false, WorldPick { script: true, ..WorldPick::default() });
+        apply_policy(
+            &mut regs as *mut Regs,
+            0x1000,
+            0x2000,
+            false,
+            WorldPick {
+                script: true,
+                ..WorldPick::default()
+            },
+        );
         assert_eq!(regs.rax, 0x570C_0001);
-        apply_policy(&mut regs as *mut Regs, 0x1000, 0x2000, false, WorldPick { car: true, yours: true, ..WorldPick::default() });
+        apply_policy(
+            &mut regs as *mut Regs,
+            0x1000,
+            0x2000,
+            false,
+            WorldPick {
+                car: true,
+                yours: true,
+                ..WorldPick::default()
+            },
+        );
         assert_eq!(regs.rax, 0x570C_0001);
-        apply_policy(&mut regs as *mut Regs, 0x1000, 0x2000, false, WorldPick { car: true, mission: true, ..WorldPick::default() });
+        apply_policy(
+            &mut regs as *mut Regs,
+            0x1000,
+            0x2000,
+            false,
+            WorldPick {
+                car: true,
+                mission: true,
+                ..WorldPick::default()
+            },
+        );
         assert_eq!(regs.rax, 0x570C_0001);
 
         // 5. Mud Club's own broadcast stays for ordinary traffic; another station rolls to Custom.
-        assert!(MEMORY
-            .set(MemoryApi {
-                read: fake_read,
-                write: fake_write,
-                is_readable: fake_readable,
-                find_pattern: fake_pattern,
-                call_win64: fake_call,
-                title_tls_block: fake_tls,
-                win32_tid: fake_tid,
-            })
-            .is_ok());
-        regs.rax = 0x1000_0000;   // station hash MUD_CLUB_HASH
-        apply_policy(&mut regs as *mut Regs, 0x1000, 0x2000, false, WorldPick { car: true, ..WorldPick::default() });
+        assert!(
+            MEMORY
+                .set(MemoryApi {
+                    read: fake_read,
+                    write: fake_write,
+                    is_readable: fake_readable,
+                    find_pattern: fake_pattern,
+                    call_win64: fake_call,
+                    title_tls_block: fake_tls,
+                    win32_tid: fake_tid,
+                })
+                .is_ok()
+        );
+        regs.rax = 0x1000_0000; // station hash MUD_CLUB_HASH
+        apply_policy(
+            &mut regs as *mut Regs,
+            0x1000,
+            0x2000,
+            false,
+            WorldPick {
+                car: true,
+                ..WorldPick::default()
+            },
+        );
         assert_eq!(regs.rax, 0x1000_0000);
-        regs.rax = 0x1100_0000;   // station hash 0x12345678
-        apply_policy(&mut regs as *mut Regs, 0x1000, 0x2000, false, WorldPick { car: true, ..WorldPick::default() });
+        regs.rax = 0x1100_0000; // station hash 0x12345678
+        apply_policy(
+            &mut regs as *mut Regs,
+            0x1000,
+            0x2000,
+            false,
+            WorldPick {
+                car: true,
+                ..WorldPick::default()
+            },
+        );
         assert_eq!(regs.rax, 0xCAFE_0001);
 
         // 6. Place music (#146/#166): a fixed place follows world_genre=any and keeps its answer.
@@ -1126,24 +1223,48 @@ mod tests {
         PLACE_MUSIC.store(true, Ordering::Release);
         KEEP_N.store(0, Ordering::Release);
         MISSION_RUNNING.store(false, Ordering::SeqCst);
-        PLACE_ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        assert_eq!(place_pick(0x1100_0000, PLACE_RVA as u64, 0x2222), 0xCAFE_0001);
+        PLACE_ANSWERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        assert_eq!(
+            place_pick(0x1100_0000, PLACE_RVA as u64, 0x2222),
+            0xCAFE_0001
+        );
         // With the answer cached, the place keeps it even if the general mode changed meanwhile.
         MODE.store(MODE_GENRE, Ordering::Release);
-        assert_eq!(place_pick(0x1100_0000, PLACE_RVA as u64, 0x2222), 0xCAFE_0001);
-        PLACE_ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        assert_eq!(place_pick(0x1100_0000, PLACE_RVA as u64, 0x2222), 0x1100_0000);
+        assert_eq!(
+            place_pick(0x1100_0000, PLACE_RVA as u64, 0x2222),
+            0xCAFE_0001
+        );
+        PLACE_ANSWERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        assert_eq!(
+            place_pick(0x1100_0000, PLACE_RVA as u64, 0x2222),
+            0x1100_0000
+        );
         // Kept stations stay; missions keep their own music; place_music=0 leaves places alone.
         MODE.store(MODE_ANY, Ordering::Release);
         KEEP[0].store(0x1234_5678, Ordering::Relaxed);
         KEEP_N.store(1, Ordering::Release);
-        assert_eq!(place_pick(0x1100_0000, PLACE_RVA as u64, 0x3333), 0x1100_0000);
+        assert_eq!(
+            place_pick(0x1100_0000, PLACE_RVA as u64, 0x3333),
+            0x1100_0000
+        );
         KEEP_N.store(0, Ordering::Release);
         MISSION_RUNNING.store(true, Ordering::SeqCst);
-        assert_eq!(place_pick(0x1100_0000, PLACE_RVA as u64, 0x3333), 0x1100_0000);
+        assert_eq!(
+            place_pick(0x1100_0000, PLACE_RVA as u64, 0x3333),
+            0x1100_0000
+        );
         MISSION_RUNNING.store(false, Ordering::SeqCst);
         PLACE_MUSIC.store(false, Ordering::Release);
-        assert_eq!(place_pick(0x1100_0000, PLACE_RVA as u64, 0x3333), 0x1100_0000);
+        assert_eq!(
+            place_pick(0x1100_0000, PLACE_RVA as u64, 0x3333),
+            0x1100_0000
+        );
 
         shutdown();
     }
@@ -1152,11 +1273,13 @@ mod tests {
 
     unsafe extern "C" fn fake_read(addr: usize, out: *mut u8, len: usize) -> bool {
         let value: u64 = match (addr, len) {
-            (0x1000_0360, 8) => 0x2000_0000,          // asset pointer of the Mud Club station
+            (0x1000_0360, 8) => 0x2000_0000, // asset pointer of the Mud Club station
             (0x2000_0008, 4) => MUD_CLUB_HASH as u64,
-            (0x1100_0360, 8) => 0x2100_0000,          // asset pointer of an ordinary station
+            (0x1100_0360, 8) => 0x2100_0000, // asset pointer of an ordinary station
             (0x2100_0008, 4) => 0x1234_5678,
-            (a, 1) if a == 0x10_0000 + MISSION_RUNNING_RVA => u64::from(MISSION_RUNNING.load(Ordering::SeqCst)),
+            (a, 1) if a == 0x10_0000 + MISSION_RUNNING_RVA => {
+                u64::from(MISSION_RUNNING.load(Ordering::SeqCst))
+            }
             _ => return false,
         };
         let bytes = value.to_le_bytes();
@@ -1169,7 +1292,11 @@ mod tests {
     extern "C" fn fake_readable(_addr: usize, _len: usize) -> bool {
         false
     }
-    unsafe extern "C" fn fake_pattern(_start: usize, _len: usize, _pattern: pengvin_mod::Utf8) -> usize {
+    unsafe extern "C" fn fake_pattern(
+        _start: usize,
+        _len: usize,
+        _pattern: pengvin_mod::Utf8,
+    ) -> usize {
         0
     }
     unsafe extern "C" fn fake_call(
@@ -1190,6 +1317,7 @@ mod tests {
 
     #[test]
     fn app_station_is_only_offered_to_world_radios_while_listening() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         HOOKED.store(true, Ordering::Release);
         CUSTOM.store(0xCAFE_0001, Ordering::Release);
         MODE.store(MODE_ANY, Ordering::Release);
@@ -1199,23 +1327,71 @@ mod tests {
         APP_SOURCE.store(true, Ordering::Release);
         APP_YOURS.store(false, Ordering::Release);
         let stock = 0x1100_0000u64;
-        assert_eq!(apply_station(stock, 11, 22, false, WorldPick::default()), stock);
+        assert_eq!(
+            apply_station(stock, 11, 22, false, WorldPick::default()),
+            stock
+        );
         APP_YOURS.store(true, Ordering::Release);
-        assert_eq!(apply_station(stock, 33, 44, false, WorldPick::default()), 0xCAFE_0001);
+        assert_eq!(
+            apply_station(stock, 33, 44, false, WorldPick::default()),
+            0xCAFE_0001
+        );
         APP_SOURCE.store(false, Ordering::Release);
         APP_YOURS.store(false, Ordering::Release);
-        assert_eq!(apply_station(stock, 55, 66, false, WorldPick::default()), 0xCAFE_0001);
+        assert_eq!(
+            apply_station(stock, 55, 66, false, WorldPick::default()),
+            0xCAFE_0001
+        );
         shutdown();
     }
 
     #[test]
     fn world_pick_stays_only_for_own_mission_or_script_radios() {
-        assert!(!WorldPick { car: true, ..WorldPick::default() }.stays());
-        assert!(!WorldPick { mission: true, ..WorldPick::default() }.stays());
-        assert!(WorldPick { car: true, yours: true, ..WorldPick::default() }.stays());
-        assert!(WorldPick { car: true, mission: true, ..WorldPick::default() }.stays());
-        assert!(WorldPick { script: true, ..WorldPick::default() }.stays());
+        assert!(
+            !WorldPick {
+                car: true,
+                ..WorldPick::default()
+            }
+            .stays()
+        );
+        assert!(
+            !WorldPick {
+                mission: true,
+                ..WorldPick::default()
+            }
+            .stays()
+        );
+        assert!(
+            WorldPick {
+                car: true,
+                yours: true,
+                ..WorldPick::default()
+            }
+            .stays()
+        );
+        assert!(
+            WorldPick {
+                car: true,
+                mission: true,
+                ..WorldPick::default()
+            }
+            .stays()
+        );
+        assert!(
+            WorldPick {
+                script: true,
+                ..WorldPick::default()
+            }
+            .stays()
+        );
         // A place opened by place_music may change even when a script tuned it.
-        assert!(!WorldPick { script: true, open_place: true, ..WorldPick::default() }.stays());
+        assert!(
+            !WorldPick {
+                script: true,
+                open_place: true,
+                ..WorldPick::default()
+            }
+            .stays()
+        );
     }
 }

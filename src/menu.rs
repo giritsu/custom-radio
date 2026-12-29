@@ -282,16 +282,61 @@ static MOUSE: Mutex<MouseState> = Mutex::new(MouseState {
     pending: Vec::new(),
 });
 static HITMAP: Mutex<HitMap> = Mutex::new(HitMap {
-    close_btn: HitRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
-    back_btn: HitRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
-    prev_btn: HitRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
-    play_btn: HitRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
-    next_btn: HitRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
-    seek_bar: HitRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
-    tabs: [HitRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }; 8],
+    close_btn: HitRect {
+        x: 0.0,
+        y: 0.0,
+        w: 0.0,
+        h: 0.0,
+    },
+    back_btn: HitRect {
+        x: 0.0,
+        y: 0.0,
+        w: 0.0,
+        h: 0.0,
+    },
+    prev_btn: HitRect {
+        x: 0.0,
+        y: 0.0,
+        w: 0.0,
+        h: 0.0,
+    },
+    play_btn: HitRect {
+        x: 0.0,
+        y: 0.0,
+        w: 0.0,
+        h: 0.0,
+    },
+    next_btn: HitRect {
+        x: 0.0,
+        y: 0.0,
+        w: 0.0,
+        h: 0.0,
+    },
+    seek_bar: HitRect {
+        x: 0.0,
+        y: 0.0,
+        w: 0.0,
+        h: 0.0,
+    },
+    tabs: [HitRect {
+        x: 0.0,
+        y: 0.0,
+        w: 0.0,
+        h: 0.0,
+    }; 8],
     rows: Vec::new(),
-    queue_search: HitRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
-    queue_clear: HitRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+    queue_search: HitRect {
+        x: 0.0,
+        y: 0.0,
+        w: 0.0,
+        h: 0.0,
+    },
+    queue_clear: HitRect {
+        x: 0.0,
+        y: 0.0,
+        w: 0.0,
+        h: 0.0,
+    },
     queue_rows: Vec::new(),
     has_child: false,
     back_token: 0,
@@ -442,13 +487,14 @@ pub fn pre_input(
         let hit = HITMAP.lock().unwrap_or_else(|e| e.into_inner());
         let mut ui = UI.lock().unwrap_or_else(|e| e.into_inner());
         ui.close_hint = hint.clone();
-        let (tracks_station, total_rows, total_filtered) = snapshot_view().map_or((-1, 0, 0), |v| {
-            (
-                v.tracks_header.station,
-                v.rows.len(),
-                v.filtered_tracks.len(),
-            )
-        });
+        let (tracks_station, total_rows, total_filtered) =
+            snapshot_view().map_or((-1, 0, 0), |v| {
+                (
+                    v.tracks_header.station,
+                    v.rows.len(),
+                    v.filtered_tracks.len(),
+                )
+            });
 
         for action in actions {
             match action {
@@ -475,8 +521,9 @@ pub fn pre_input(
                     if ui.queue_open {
                         let visible = QUEUE_VISIBLE_ROWS.load(Ordering::Relaxed).max(1);
                         let max_scroll = total_filtered.saturating_sub(visible);
-                        ui.queue_scroll =
-                            (ui.queue_scroll as isize + step).clamp(0, max_scroll as isize) as usize;
+                        ui.queue_scroll = (ui.queue_scroll as isize + step)
+                            .clamp(0, max_scroll as isize)
+                            as usize;
                     } else {
                         let max_scroll = total_rows.saturating_sub(1);
                         ui.settings_scroll = (ui.settings_scroll as isize + step)
@@ -572,7 +619,8 @@ pub fn pre_input(
                             continue;
                         }
                         ui.queue_typing = false;
-                        if let Some(qhit) = hit.queue_rows.iter().find(|r| r.rect.contains(px, py)) {
+                        if let Some(qhit) = hit.queue_rows.iter().find(|r| r.rect.contains(px, py))
+                        {
                             ui.queue_selected = qhit.filtered_index;
                             if tracks_station >= 0 {
                                 backend::jump_track(runtime, tracks_station, qhit.track_index);
@@ -593,8 +641,7 @@ pub fn pre_input(
                                 if let Some(bar) = rhit.slider
                                     && bar.contains(px, py)
                                 {
-                                    let val =
-                                        slider_value_from_x(bar, px, rhit.maximum, rhit.step);
+                                    let val = slider_value_from_x(bar, px, rhit.maximum, rhit.step);
                                     backend::menu_action(
                                         runtime,
                                         rhit.pane_index,
@@ -612,7 +659,13 @@ pub fn pre_input(
                                     });
                                 } else {
                                     // Clicking slider label opens exact numeric editor.
-                                    backend::menu_action(runtime, rhit.pane_index, 0, rhit.token, 6);
+                                    backend::menu_action(
+                                        runtime,
+                                        rhit.pane_index,
+                                        0,
+                                        rhit.token,
+                                        6,
+                                    );
                                 }
                             }
                             KIND_CHOICE => {
@@ -1251,7 +1304,9 @@ fn paint_scrollbar(
     }
     let bar_w = 5.0 * unit;
     rect(overlay, x, y, bar_w, h, 0x3b2648aa, bar_w * 0.5);
-    let thumb_h = ((visible as f32 / total as f32) * h).max(26.0 * unit).min(h);
+    let thumb_h = ((visible as f32 / total as f32) * h)
+        .max(26.0 * unit)
+        .min(h);
     let max_first = total.saturating_sub(visible).max(1);
     let frac = (first.min(max_first) as f32) / max_first as f32;
     let thumb_y = y + (h - thumb_h) * frac;
@@ -1287,7 +1342,16 @@ fn paint(overlay: &Overlay, view: &View, cursor: Option<(f32, f32)>) {
 
     // Main panel with vertical gradient + subtle border + rose accent rail.
     rect_vgrad(overlay, x, y, panel_w, panel_h, PANEL_TOP, PANEL_BOTTOM);
-    outline(overlay, x, y, panel_w, panel_h, PANEL_BORDER, 0.0, 1.5 * unit);
+    outline(
+        overlay,
+        x,
+        y,
+        panel_w,
+        panel_h,
+        PANEL_BORDER,
+        0.0,
+        1.5 * unit,
+    );
     rect(overlay, x, y, 6.0 * unit, panel_h, ACCENT, 0.0);
 
     let heading = 34.0 * unit;
@@ -1347,7 +1411,11 @@ fn paint(overlay: &Overlay, view: &View, cursor: Option<(f32, f32)>) {
         close_rect.y,
         close_rect.w,
         close_rect.h,
-        if hovered(close_rect) { ACCENT } else { PANEL_ALT },
+        if hovered(close_rect) {
+            ACCENT
+        } else {
+            PANEL_ALT
+        },
         6.0 * unit,
     );
     text(
@@ -2120,7 +2188,11 @@ fn paint_queue<F: Fn(HitRect) -> bool>(
         search_rect.y,
         search_rect.w,
         search_rect.h,
-        if view.queue_typing { ACCENT } else { PANEL_BORDER },
+        if view.queue_typing {
+            ACCENT
+        } else {
+            PANEL_BORDER
+        },
         6.0 * unit,
         1.5 * unit,
     );
@@ -2321,7 +2393,8 @@ fn paint_queue<F: Fn(HitRect) -> bool>(
         } else {
             (content_w * 0.28).min(280.0 * unit)
         };
-        let title_room = (content_w - 62.0 * unit - artist_room - dur_room - 24.0 * unit).max(120.0 * unit);
+        let title_room =
+            (content_w - 62.0 * unit - artist_room - dur_room - 24.0 * unit).max(120.0 * unit);
 
         text(
             overlay,
@@ -2423,13 +2496,10 @@ impl HudTracker {
             return 0;
         }
         self.inactive_since_ns = 0;
-        let radio_changed = !self.active
-            || self.station != station_hash
-            || self.source_index != source_index;
+        let radio_changed =
+            !self.active || self.station != station_hash || self.source_index != source_index;
         let title_changed = self.title != title_hash;
-        if show_now > 0
-            && (radio_changed || (title_changed && (show_now >= 2 || show_skip)))
-        {
+        if show_now > 0 && (radio_changed || (title_changed && (show_now >= 2 || show_skip))) {
             self.shown_until_ns = now_ns.saturating_add(lifetime_ns);
         }
         self.active = true;
@@ -2675,12 +2745,25 @@ fn paint_hud(overlay: &Overlay, view: &View) {
         );
         let head_x = bar_x + bar_w * frac;
         let head_y = bar_y + bar_h * 0.5;
-        circle(overlay, head_x, head_y, (bar_h * 0.95).max(4.5 * unit), 0x161420f0);
-        circle(overlay, head_x, head_y, (bar_h * 0.62).max(3.0 * unit), fill_color);
+        circle(
+            overlay,
+            head_x,
+            head_y,
+            (bar_h * 0.95).max(4.5 * unit),
+            0x161420f0,
+        );
+        circle(
+            overlay,
+            head_x,
+            head_y,
+            (bar_h * 0.62).max(3.0 * unit),
+            fill_color,
+        );
 
         // Elapsed & total duration labels flanking the wheel progress bar (M:SS).
         if playback.bar_text > 0.0 {
-            let time_px = (playback.bar_text * overlay.height * 0.85).clamp(13.0 * unit, 36.0 * unit);
+            let time_px =
+                (playback.bar_text * overlay.height * 0.85).clamp(13.0 * unit, 36.0 * unit);
             let time_scale = font_scale(overlay, time_px);
             let gap = (time_px * 0.5).max(8.0 * unit);
             let text_y = head_y - time_px * 0.52;
@@ -2699,15 +2782,7 @@ fn paint_hud(overlay: &Overlay, view: &View) {
                 0x0e0a14cc,
                 2,
             );
-            text(
-                overlay,
-                left_time,
-                bar_x - gap,
-                text_y,
-                time_scale,
-                INK,
-                2,
-            );
+            text(overlay, left_time, bar_x - gap, text_y, time_scale, INK, 2);
             text(
                 overlay,
                 right_time,
@@ -2891,28 +2966,52 @@ mod tests {
         let t2 = fnv(b"Song B");
 
         // On foot / interior / parked car outside (active == false): never shows.
-        assert_eq!(hud.step(false, 1, false, s1, t1, 1, true, 1_000_000_000, life), 0);
-        assert_eq!(hud.step(false, 2, true, s1, t2, 1, true, 2_000_000_000, life), 0);
+        assert_eq!(
+            hud.step(false, 1, false, s1, t1, 1, true, 1_000_000_000, life),
+            0
+        );
+        assert_eq!(
+            hud.step(false, 2, true, s1, t2, 1, true, 2_000_000_000, life),
+            0
+        );
 
         // Entering car on Custom: shows once for lifetime.
         let until = hud.step(true, 1, false, s1, t1, 1, true, 10_000_000_000, life);
         assert_eq!(until, 14_000_000_000);
 
         // After card fades out, a 100 ms blip while driving must NOT re-trigger the popup.
-        assert_eq!(hud.step(true, 1, false, s1, t1, 1, true, 15_000_000_000, life), 0);
-        assert_eq!(hud.step(false, 1, false, s1, t1, 1, true, 15_050_000_000, life), 0);
-        assert_eq!(hud.step(true, 1, false, s1, t1, 1, true, 15_150_000_000, life), 0);
+        assert_eq!(
+            hud.step(true, 1, false, s1, t1, 1, true, 15_000_000_000, life),
+            0
+        );
+        assert_eq!(
+            hud.step(false, 1, false, s1, t1, 1, true, 15_050_000_000, life),
+            0
+        );
+        assert_eq!(
+            hud.step(true, 1, false, s1, t1, 1, true, 15_150_000_000, life),
+            0
+        );
 
         // Exiting car for >= 250 ms hides immediately and re-arms for next vehicle entry.
-        assert_eq!(hud.step(false, 1, false, s1, t1, 1, true, 20_000_000_000, life), 0);
-        assert_eq!(hud.step(false, 1, false, s1, t1, 1, true, 20_300_000_000, life), 0);
+        assert_eq!(
+            hud.step(false, 1, false, s1, t1, 1, true, 20_000_000_000, life),
+            0
+        );
+        assert_eq!(
+            hud.step(false, 1, false, s1, t1, 1, true, 20_300_000_000, life),
+            0
+        );
         assert_eq!(
             hud.step(true, 1, false, s1, t1, 1, true, 25_000_000_000, life),
             29_000_000_000
         );
 
         // In mode 1, passive track rollover does not pop up, but skip does.
-        assert_eq!(hud.step(true, 1, false, s1, t2, 1, true, 30_000_000_000, life), 0);
+        assert_eq!(
+            hud.step(true, 1, false, s1, t2, 1, true, 30_000_000_000, life),
+            0
+        );
         assert_eq!(
             hud.step(true, 1, true, s1, t1, 1, true, 31_000_000_000, life),
             35_000_000_000
@@ -2923,7 +3022,10 @@ mod tests {
             hud.step(true, 2, false, s1, t2, 1, true, 36_000_000_000, life),
             40_000_000_000
         );
-        assert_eq!(hud.step(false, 2, false, s1, t2, 1, true, 37_000_000_000, life), 0);
+        assert_eq!(
+            hud.step(false, 2, false, s1, t2, 1, true, 37_000_000_000, life),
+            0
+        );
     }
 
     #[test]

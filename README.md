@@ -67,13 +67,13 @@ This is a native Linux PengVIn port of [GTA6 Custom Radio](https://github.com/ku
 
 - Supported links: YouTube playlists, albums and single videos; YouTube Music playlists and albums; SoundCloud tracks, sets, artist tracks and artist likes pages. Each link becomes its own source on the Custom station. Switch to it with the source control shown on the radio wheel (Page Down / Page Up default, or `,` / `.` in some presets).
 - You can also add a copied link from the settings menu: **F2 → Sources → YouTube Links → Add copied link**. After you select it, the menu asks for an optional **Link name** (leave it blank to use the YouTube title, or choose **Add without a name**); the name is saved as `Name = URL` in `youtube.txt`. Select a saved link → **Rename link** to change or clear its name later; in **Multiple stations** mode an auto-created station folder follows the link name unless you renamed that station in the **Stations** tab. Edits to `youtube.txt` are detected while the game runs (usually within one to two seconds); removing a link removes its source.
-- Requirements for these sources: `ffmpeg` and `curl` on `PATH`, plus `network = true` in `mod.toml`. On first use the mod downloads `yt-dlp` and Deno into `mods/.pengvin/data/custom-radio/tools/`; playback downloads are cached under `cache/` (default limit 2048 MiB, configurable under **Music sources → YouTube cache size**).
+- Requirements for these sources: `ffmpeg` and `curl` on `PATH`, plus `network = true` in `mod.toml`. `ffmpeg` may also be placed at `mods/.pengvin/data/custom-radio/tools/ffmpeg` (checked before `PATH`, useful on Bazzite/SteamOS where Homebrew tools may not be on the game's `PATH`). On first use the mod downloads `yt-dlp` and Deno into `mods/.pengvin/data/custom-radio/tools/`; playback downloads are cached under `cache/` (default limit 2048 MiB, configurable under **Music sources → YouTube cache size**).
 - If a link shows `Checking` or fails, check the log at `~/.local/share/PengVIn/mods/.pengvin/logs/custom-radio.log` for lines beginning with `youtube:` and ensure the log contains `host program helper connected` and `youtube: N song(s) in ...`.
 
 ### Internet radio streams (`streams.txt`)
 
 - Edit `~/.local/share/PengVIn/mods/.pengvin/data/custom-radio/streams.txt`. Put one stream per line as `Name=https://...` (the name is optional); blank lines and lines starting with `#` or `;` are ignored. Restart the game after changing it.
-- AAC, HLS (`.m3u8`) and MP3/ICY streams are played live through `ffmpeg` (required on `PATH`). Each stream becomes its own source on the Custom station.
+- AAC, HLS (`.m3u8`) and MP3/ICY streams are played live through `ffmpeg` (`PATH` or `mods/.pengvin/data/custom-radio/tools/ffmpeg`). Each stream becomes its own source on the Custom station.
 
 ### Streaming apps, Plex and Subsonic
 
@@ -96,7 +96,7 @@ This is a native Linux PengVIn port of [GTA6 Custom Radio](https://github.com/ku
 ## Requirements
 
 - PengVIn running GTA VI 1.0.2.1 (native Linux mod ABI).
-- `ffmpeg` and `curl` on `PATH` for YouTube / YouTube Music / SoundCloud sources. The first use downloads yt-dlp and Deno into the mod data folder. `network = true` in `mod.toml` is required so PengVIn's program helper can give the downloader network access; the game itself runs in an isolated network namespace.
+- `ffmpeg` and `curl` on `PATH` for YouTube / YouTube Music / SoundCloud and internet-stream sources; `ffmpeg` is also picked up from `mods/.pengvin/data/custom-radio/tools/ffmpeg` when it is not on `PATH`. The first use downloads yt-dlp and Deno into the mod data folder. `network = true` in `mod.toml` is required so PengVIn's program helper can give the downloader network access; the game itself runs in an isolated network namespace.
 - Local files, Plex and Subsonic work without YouTube tools. Spotify/Apple Music/TIDAL use the existing system media integration.
 
 ## Build and community packaging
@@ -127,7 +127,7 @@ Build dependencies: C++20 compiler, `pkg-config`, Rust 1.100+, and required deve
 ## Troubleshooting
 
 - Log file: `~/.local/share/PengVIn/mods/.pengvin/logs/custom-radio.log`. Debug logging is **off by default** for performance; enable **F2 → Advanced → Diagnostics → Debug logging** (or set `logging=1` in `radio.ini`) before reproducing an issue.
-- YouTube sources: look for `host program helper connected`, `youtube: yt-dlp ready`, `youtube: deno ready`, `youtube: reading <url>` and `youtube: N song(s) in <url>`. Tools live in `mods/.pengvin/data/custom-radio/tools/`; `ffmpeg` and `curl` must be on `PATH`.
+- YouTube sources: look for `host program helper connected`, `youtube: yt-dlp ready`, `youtube: deno ready`, `youtube: reading <url>` and `youtube: N song(s) in <url>`. Tools live in `mods/.pengvin/data/custom-radio/tools/`; `ffmpeg` can be on `PATH` or in that folder (`tools/ffmpeg`), and `curl` must be on `PATH`.
 - Local music is not listed: confirm files use a supported extension, are readable, and are inside `mods/.pengvin/data/custom-radio/music/` (following symlinks). Use the F2 menu's rescan action after adding files if the watcher missed a change.
 - Radio wheel shows no logo or the wrong source logo: confirm the installed `libcustom_radio.so` is from the latest build and the radio source is selected (radio off intentionally shows the Custom Radio logo).
 

@@ -2,11 +2,7 @@
 //! Raise the title's radio wheel list window from 30 to 112 entries (#128), as upstream
 //! `wheel_window_hook` does. Without this hook the game's list view mixes slices past 30
 //! entries, leaving room for only 7 extra stations.
-use crate::{
-    Services,
-    services,
-    title::HOOK_GATE,
-};
+use crate::{Services, services, title::HOOK_GATE};
 use pengvin_mod::hooks::{Hooks, MemoryApi, Regs};
 use std::sync::{
     OnceLock,
@@ -30,12 +26,14 @@ static MEMORY: OnceLock<MemoryApi> = OnceLock::new();
 
 fn rd_u32(mem: &MemoryApi, addr: usize) -> Option<u32> {
     let mut bytes = [0u8; 4];
-    unsafe { (mem.read)(addr, bytes.as_mut_ptr(), bytes.len()) }.then_some(u32::from_le_bytes(bytes))
+    unsafe { (mem.read)(addr, bytes.as_mut_ptr(), bytes.len()) }
+        .then_some(u32::from_le_bytes(bytes))
 }
 
 fn rd_u64(mem: &MemoryApi, addr: usize) -> Option<u64> {
     let mut bytes = [0u8; 8];
-    unsafe { (mem.read)(addr, bytes.as_mut_ptr(), bytes.len()) }.then_some(u64::from_le_bytes(bytes))
+    unsafe { (mem.read)(addr, bytes.as_mut_ptr(), bytes.len()) }
+        .then_some(u64::from_le_bytes(bytes))
 }
 
 fn wr_u32(mem: &MemoryApi, addr: usize, value: u32) -> bool {
@@ -100,7 +98,9 @@ pub fn stage(s: &Services, hooks: &Hooks) -> bool {
     };
     HOOKED.store(installed, Ordering::Release);
     if installed {
-        s.host.log("Custom Radio: radio wheel window raised to 112 entries (up to 89 extra stations)");
+        s.host.log(
+            "Custom Radio: radio wheel window raised to 112 entries (up to 89 extra stations)",
+        );
     } else if s.matches(LIST_WINDOW_RVA, &LIST_WINDOW_SIG) {
         s.host.log(
             "Custom Radio: wheel window hook unavailable; keeping the 30-entry wheel (7 extra stations)",

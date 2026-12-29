@@ -8,10 +8,7 @@ use crate::{
 use pengvin_mod::hooks::{Hooks, Regs};
 use std::{
     cell::RefCell,
-    sync::{
-        Mutex, RwLock,
-        atomic::AtomicUsize,
-    },
+    sync::{Mutex, RwLock, atomic::AtomicUsize},
 };
 const LOOKUP: usize = 0x4ffe10;
 const SIGNATURE: &[u8] = &[
@@ -92,7 +89,10 @@ const MAX_STATIONS: usize = 90;
 
 pub fn sanitize_name(raw: &str) -> String {
     let trimmed = raw.trim();
-    let cleaned: String = trimmed.chars().filter(|&c| c != '\0' && c != '\r' && c != '\n').collect();
+    let cleaned: String = trimmed
+        .chars()
+        .filter(|&c| c != '\0' && c != '\r' && c != '\n')
+        .collect();
     let cleaned = cleaned.trim();
     if cleaned.is_empty() {
         return DEFAULT_NAME.to_string();
@@ -196,7 +196,10 @@ unsafe extern "C" fn before(_user: usize, regs: *mut Regs) {
     }
 }
 unsafe extern "C" fn after(_user: usize, regs: *mut Regs) {
-    let Some(name) = REQUESTS.with(|requests| requests.borrow_mut().pop()).flatten() else {
+    let Some(name) = REQUESTS
+        .with(|requests| requests.borrow_mut().pop())
+        .flatten()
+    else {
         return;
     };
     let Some(_life) = crate::services::hook_guard() else {
@@ -320,7 +323,8 @@ mod tests {
         let p_utf16 = store.entry_ptr(0x1234, true, "Vice Beats FM");
         let t_utf16 = unsafe { &*(p_utf16 as *const Text) };
         let expected: Vec<u16> = "Vice Beats FM".encode_utf16().chain([0]).collect();
-        let actual = unsafe { std::slice::from_raw_parts(t_utf16.text as *const u16, expected.len()) };
+        let actual =
+            unsafe { std::slice::from_raw_parts(t_utf16.text as *const u16, expected.len()) };
         assert_eq!(actual, expected.as_slice());
 
         // Deduplicates identical entries without growing the pool.

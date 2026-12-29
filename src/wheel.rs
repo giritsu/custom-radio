@@ -122,7 +122,9 @@ fn cached_logo(
 ) -> Option<Vec<u8>> {
     for candidate in candidates {
         let path = dir.join(candidate);
-        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
         if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_LOGO_BYTES as u64 {
             continue;
         }
@@ -180,10 +182,15 @@ pub fn sync_station_logos(base: &str, extra_logos: &[[u8; 24]], show_custom: boo
     store.last_check_ns = now_ns;
     if !same_names {
         store.base = base.to_string();
-        store.extras = extra_logos.iter().map(|raw| cstr24(raw).to_string()).collect();
+        store.extras = extra_logos
+            .iter()
+            .map(|raw| cstr24(raw).to_string())
+            .collect();
         store.show_custom = show_custom;
     }
-    let Some(dir) = store.data_dir.clone() else { return };
+    let Some(dir) = store.data_dir.clone() else {
+        return;
+    };
     let base_name = store.base.clone();
     let base_candidates = logo_candidates(&base_name);
     let base_bytes = cached_logo(&dir, "custom", &base_candidates, &mut store.files);
@@ -204,7 +211,12 @@ pub fn sync_station_logos(base: &str, extra_logos: &[[u8; 24]], show_custom: boo
         } else {
             Vec::new()
         };
-        let bytes = cached_logo(&dir, &format!("extra:{name}"), &candidates, &mut store.files);
+        let bytes = cached_logo(
+            &dir,
+            &format!("extra:{name}"),
+            &candidates,
+            &mut store.files,
+        );
         if bytes.is_some() {
             specs.push((bytes, true));
         } else {
@@ -314,9 +326,13 @@ pub fn sync_custom_logo(raw_filename: &str) {
     let data_dir = watcher.data_dir.clone();
     let candidates = logo_candidates(name);
     for candidate in candidates {
-        let Some(dir) = data_dir.as_ref() else { continue };
+        let Some(dir) = data_dir.as_ref() else {
+            continue;
+        };
         let path = dir.join(candidate);
-        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
         if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_LOGO_BYTES as u64 {
             continue;
         }
@@ -597,7 +613,9 @@ fn discover_tiles(s: &Services, r: &Registry) -> Option<Vec<Tile>> {
         if s.ptr(cell + 0x70) != Some(list) {
             continue;
         }
-        if slots.iter().any(|&(_, prev_content, prev_cell)| content == prev_content || cell == prev_cell)
+        if slots
+            .iter()
+            .any(|&(_, prev_content, prev_cell)| content == prev_content || cell == prev_cell)
         {
             return None;
         }
@@ -627,7 +645,9 @@ fn discover_tiles(s: &Services, r: &Registry) -> Option<Vec<Tile>> {
     }
     let mut out = Vec::with_capacity(slots.len());
     for (image, content, cell) in slots {
-        out.push(measure_tile(s, r.context, viewport, list, cell, content, image)?);
+        out.push(measure_tile(
+            s, r.context, viewport, list, cell, content, image,
+        )?);
     }
     Some(out)
 }
@@ -690,9 +710,9 @@ pub fn tile_visible(s: &Services) -> bool {
     TILE_IMAGES
         .lock()
         .map(|images| {
-            images.iter().any(|&image| {
-                image != 0 && visible(s, image, context + 0x18)
-            })
+            images
+                .iter()
+                .any(|&image| image != 0 && visible(s, image, context + 0x18))
         })
         .unwrap_or(false)
 }
@@ -737,7 +757,11 @@ impl Art {
         }
     }
     fn uses_canvas(&self, allow_cover: bool) -> bool {
-        radio_on(self.flags) && allow_cover && self.cover && self.canvas_ready && self.canvas_id != 0
+        radio_on(self.flags)
+            && allow_cover
+            && self.cover
+            && self.canvas_ready
+            && self.canvas_id != 0
     }
     fn image_key(&self, allow_cover: bool) -> u64 {
         if !radio_on(self.flags) {
@@ -907,7 +931,10 @@ unsafe fn sync_cover(o: &Overlay, art: &mut Art) {
     art.uploaded = Some(art.revision);
     if art.rgba_w > 0
         && art.rgba_h > 0
-        && art.rgba.len() == (art.rgba_w as usize).saturating_mul(art.rgba_h as usize).saturating_mul(4)
+        && art.rgba.len()
+            == (art.rgba_w as usize)
+                .saturating_mul(art.rgba_h as usize)
+                .saturating_mul(4)
     {
         if art.canvas_id == 0 || art.canvas_w != art.rgba_w || art.canvas_h != art.rgba_h {
             if art.canvas_id != 0 {
@@ -965,7 +992,19 @@ unsafe fn paint_art(
         unsafe { (o.canvas_draw)(o.ctx, art.canvas_id, x, y, w, h, 1., 1., 1., 1.) != 0 }
     } else {
         unsafe {
-            (o.image_draw_memory)(o.ctx, art.image_key(allow_cover), x, y, w, h, 1., 1., 1., 1., 0) != 0
+            (o.image_draw_memory)(
+                o.ctx,
+                art.image_key(allow_cover),
+                x,
+                y,
+                w,
+                h,
+                1.,
+                1.,
+                1.,
+                1.,
+                0,
+            ) != 0
         }
     }
 }
@@ -990,8 +1029,12 @@ unsafe fn load_default_logo(o: &Overlay, art: &mut Art) {
     } != 0;
 }
 unsafe fn load_station_logo(o: &Overlay, art: &mut Art, slot: usize) {
-    let Some(item) = art.station_logos.get_mut(slot) else { return };
-    let Some(bytes) = item.bytes.as_deref() else { return };
+    let Some(item) = art.station_logos.get_mut(slot) else {
+        return;
+    };
+    let Some(bytes) = item.bytes.as_deref() else {
+        return;
+    };
     if item.uploaded == Some(item.rev) {
         return;
     }
@@ -1003,7 +1046,14 @@ unsafe fn load_station_logo(o: &Overlay, art: &mut Art, slot: usize) {
         item.texture_loaded = false;
     }
     let loaded = unsafe {
-        (o.image_load_memory)(o.ctx, key, bytes.as_ptr(), bytes.len(), &mut width, &mut height)
+        (o.image_load_memory)(
+            o.ctx,
+            key,
+            bytes.as_ptr(),
+            bytes.len(),
+            &mut width,
+            &mut height,
+        )
     } != 0;
     item.uploaded = if loaded { Some(item.rev) } else { None };
     item.texture_loaded = loaded;
@@ -1229,9 +1279,8 @@ pub extern "C" fn draw(o: &Overlay) {
                     painted = if art.uses_canvas(true) {
                         (o.canvas_draw)(o.ctx, art.canvas_id, px, py, pw, ph, 1., 1., 1., 1.) != 0
                     } else {
-                        (o.image_draw_memory)(
-                            o.ctx, COVER_KEY, px, py, pw, ph, 1., 1., 1., 1., 0,
-                        ) != 0
+                        (o.image_draw_memory)(o.ctx, COVER_KEY, px, py, pw, ph, 1., 1., 1., 1., 0)
+                            != 0
                     };
                 }
                 if !painted {
@@ -1503,7 +1552,9 @@ mod tests {
         REGISTRY.with(|r| *r.borrow_mut() = None);
         assert!(fields(&s, context, slots, count).is_some());
         // Both primary and wraparound twin cells in distinct containers are accepted.
-        let found = REGISTRY.with(|r| discover_tiles(&s, r.borrow().as_ref().unwrap())).unwrap();
+        let found = REGISTRY
+            .with(|r| discover_tiles(&s, r.borrow().as_ref().unwrap()))
+            .unwrap();
         assert!(found.len() >= 2);
         assert_eq!(selected(&s, context), Some(true));
 
@@ -1534,7 +1585,9 @@ mod tests {
         rect(content_c, 2060., 72., 216., 216.);
         REGISTRY.with(|r| *r.borrow_mut() = None);
         assert!(fields(&s, context, slots, count).is_some());
-        let found = REGISTRY.with(|r| discover_tiles(&s, r.borrow().as_ref().unwrap())).unwrap();
+        let found = REGISTRY
+            .with(|r| discover_tiles(&s, r.borrow().as_ref().unwrap()))
+            .unwrap();
         assert_eq!(found.len(), 3);
         assert!(selected(&s, context).is_some());
     }
@@ -1544,25 +1597,45 @@ mod tests {
         let spacing = 248.0f32;
         let offset = 1234.0f32;
         // Custom + 4 extras: wheel slots 22..26, plus the wraparound twin of slot 26.
-        let mut layouts: Vec<f32> = (22..27).map(|slot| offset + slot as f32 * spacing).collect();
+        let mut layouts: Vec<f32> = (22..27)
+            .map(|slot| offset + slot as f32 * spacing)
+            .collect();
         layouts.push(offset - spacing);
-        assert_eq!(station_slots_for_layout(&layouts, 5), vec![0, 1, 2, 3, 4, 4]);
+        assert_eq!(
+            station_slots_for_layout(&layouts, 5),
+            vec![0, 1, 2, 3, 4, 4]
+        );
         // Custom hidden: extras take slots 22..25 of a 26-entry wheel.
-        let mut hidden: Vec<f32> = (22..26).map(|slot| offset + slot as f32 * spacing).collect();
+        let mut hidden: Vec<f32> = (22..26)
+            .map(|slot| offset + slot as f32 * spacing)
+            .collect();
         hidden.push(offset - spacing);
         assert_eq!(station_slots_for_layout(&hidden, 4), vec![0, 1, 2, 3, 3]);
         // A single station (and its twin) always maps to Custom's slot.
-        assert_eq!(station_slots_for_layout(&[100.0, 100.0 - 23.0 * spacing], 1), vec![0, 0]);
+        assert_eq!(
+            station_slots_for_layout(&[100.0, 100.0 - 23.0 * spacing], 1),
+            vec![0, 0]
+        );
     }
 
     #[test]
     fn custom_logo_validation_rejects_traversal_and_invalid_image_bytes() {
         assert!(is_safe_logo_filename("logo.png"));
         assert!(is_safe_logo_filename("my-station_2.jpg"));
-        for bad in ["", ".", "..", "../logo.png", "sub/logo.png", "a\\b.png", "c:logo.png"] {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../logo.png",
+            "sub/logo.png",
+            "a\\b.png",
+            "c:logo.png",
+        ] {
             assert!(!is_safe_logo_filename(bad), "should reject {bad:?}");
         }
-        assert!(looks_like_logo_image(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+        assert!(looks_like_logo_image(&[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A
+        ]));
         assert!(looks_like_logo_image(&[0xFF, 0xD8, 0xFF, 0xE0]));
         assert!(looks_like_logo_image(b"RIFF\x00\x00\x00\x00WEBP"));
         assert!(!looks_like_logo_image(b"not an image"));
@@ -1571,7 +1644,10 @@ mod tests {
 
     #[test]
     fn logo_falls_back_to_generated_first_song_cover() {
-        assert_eq!(logo_candidates("logo.png"), vec!["logo.png", AUTO_LOGO_FILE]);
+        assert_eq!(
+            logo_candidates("logo.png"),
+            vec!["logo.png", AUTO_LOGO_FILE]
+        );
         assert_eq!(logo_candidates(AUTO_LOGO_FILE), vec![AUTO_LOGO_FILE]);
         assert!(logo_candidates("").is_empty());
         assert!(logo_candidates("../logo.png").is_empty());

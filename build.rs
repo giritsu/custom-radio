@@ -1,6 +1,9 @@
 fn env_disabled(var: &str) -> bool {
     println!("cargo:rerun-if-env-changed={var}");
-    matches!(std::env::var(var).as_deref(), Ok("1") | Ok("true") | Ok("TRUE"))
+    matches!(
+        std::env::var(var).as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE")
+    )
 }
 
 fn main() {

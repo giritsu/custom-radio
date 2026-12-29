@@ -75,13 +75,7 @@ extern "C" fn exists(_: u64) -> bool {
 unsafe extern "C" fn resolve(name: Utf8) -> u64 {
     if name.len == 0 { 0 } else { 3 }
 }
-unsafe extern "C" fn invoke(
-    _: u64,
-    _: *const u64,
-    _: usize,
-    out: *mut u64,
-    cap: usize,
-) -> bool {
+unsafe extern "C" fn invoke(_: u64, _: *const u64, _: usize, out: *mut u64, cap: usize) -> bool {
     if !out.is_null() && cap > 0 {
         unsafe { *out = 20 };
     }
@@ -183,12 +177,7 @@ unsafe extern "C" fn action_get_binding(
 ) -> bool {
     false
 }
-unsafe extern "C" fn action_format_binding(
-    _: usize,
-    _: ActionId,
-    _: *mut u8,
-    _: usize,
-) -> usize {
+unsafe extern "C" fn action_format_binding(_: usize, _: ActionId, _: *mut u8, _: usize) -> usize {
     0
 }
 

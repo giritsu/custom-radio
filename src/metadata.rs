@@ -260,11 +260,7 @@ fn cached_custom(s: &Services, entity: usize, at: u64) -> bool {
     };
     let cache_gen = STATION_CACHE_GEN.load(Ordering::Acquire);
     let (c_lo, c_hi, c_gen, c_station, c_at) = STATION_CACHE.with(|cache| cache.get());
-    if c_lo == lo
-        && c_hi == hi
-        && c_gen == cache_gen
-        && at.saturating_sub(c_at) <= 25_000_000
-    {
+    if c_lo == lo && c_hi == hi && c_gen == cache_gen && at.saturating_sub(c_at) <= 25_000_000 {
         return c_station != 0;
     }
     let station = song_entity_station(s, entity);

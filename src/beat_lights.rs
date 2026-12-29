@@ -7,10 +7,7 @@
 //! replace them for Custom's player only: the beat and part come from `game_audio.cpp`'s beat
 //! tracker and loudness part finder, fed from the music written into the game's audio ring.
 
-use crate::{
-    SERVICES, Services,
-    title::HOOK_GATE,
-};
+use crate::{SERVICES, Services, title::HOOK_GATE};
 use pengvin_mod::hooks::{Hooks, MemoryApi, Regs};
 use std::{
     cell::RefCell,
@@ -30,7 +27,9 @@ const UPDATE_BYTES: [u8; 11] = [
     0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30,
 ];
 const PART_RVA: usize = 0x317510;
-const PART_BYTES: [u8; 11] = [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x01, 0x48, 0x89, 0xce];
+const PART_BYTES: [u8; 11] = [
+    0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x01, 0x48, 0x89, 0xce,
+];
 const ENERGY_RVA: usize = 0x1775b50;
 const ENERGY_BYTES: [u8; 14] = [
     0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x89, 0xd6, 0x8b, 0x51, 0x54, 0x83, 0xfa, 0x05,
@@ -58,10 +57,26 @@ struct Part {
 }
 
 static PARTS: [Part; 4] = [
-    Part { from: 0, to: i32::MAX, kind: 1 },
-    Part { from: 1, to: i32::MAX, kind: 1 },
-    Part { from: 2, to: i32::MAX, kind: 2 },
-    Part { from: 3, to: i32::MAX, kind: 3 },
+    Part {
+        from: 0,
+        to: i32::MAX,
+        kind: 1,
+    },
+    Part {
+        from: 1,
+        to: i32::MAX,
+        kind: 1,
+    },
+    Part {
+        from: 2,
+        to: i32::MAX,
+        kind: 2,
+    },
+    Part {
+        from: 3,
+        to: i32::MAX,
+        kind: 3,
+    },
 ];
 
 struct Beat {
@@ -111,12 +126,7 @@ fn beat_now() -> Beat {
     let mut next = 0f32;
     let mut bar = 0i32;
     let ok = unsafe { game_feed_beat_now(&mut bpm, &mut next, &mut bar) } != 0;
-    Beat {
-        ok,
-        bpm,
-        next,
-        bar,
-    }
+    Beat { ok, bpm, next, bar }
 }
 
 fn log_tempo(b: Beat) {
@@ -174,7 +184,10 @@ fn is_custom_player(player: u64) -> bool {
 pub fn sync_stations(entries: &[u64]) {
     let count = entries.len().min(MAX_STATIONS);
     for index in 0..MAX_STATIONS {
-        STATIONS[index].store(if index < count { entries[index] } else { 0 }, Ordering::Relaxed);
+        STATIONS[index].store(
+            if index < count { entries[index] } else { 0 },
+            Ordering::Relaxed,
+        );
     }
     STATION_COUNT.store(count, Ordering::Release);
 }
@@ -232,7 +245,9 @@ unsafe extern "C" fn beat_before(_user: usize, regs: *mut Regs) {
     });
 }
 unsafe extern "C" fn beat_after(_user: usize, regs: *mut Regs) {
-    let call = BEAT_CALLS.with(|calls| calls.borrow_mut().pop()).unwrap_or_default();
+    let call = BEAT_CALLS
+        .with(|calls| calls.borrow_mut().pop())
+        .unwrap_or_default();
     let _life = crate::services::hook_guard();
     if _life.is_none() || !ENABLED.load(Ordering::Relaxed) || !is_custom_player(call.player) {
         return;

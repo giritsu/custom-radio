@@ -1209,6 +1209,7 @@ void RadioEngine::worker()
                 if (!parked_playing) {
                     if (!out.open(2, 48000)) {
                         log_("spotify: parked speaker unavailable (no audio output); using Direct");
+                        game_feed_end_parked(true);
                         parked_speaker_.store(false, std::memory_order_relaxed);
                         platform::sleep_ms(50);
                         continue;

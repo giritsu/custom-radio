@@ -395,11 +395,13 @@ struct Runtime {
     int current_wheel_station = 0, previous_wheel_station = 0;
     bool wheel_station_tracking = false;
     bool parked_ring_active = false;
+    bool parked_ring_failed = false;
     int parked_member_engine = -1;
     void* controller = nullptr;
     std::uint32_t current_custom_hash = 0xF60CF1EAu;
     std::uint32_t music_only_hash = 0;
     std::uint32_t ad_hash = 0xF60CF1EAu;
+    int ad_station = -1;
     int auto_car_source = -1;
     std::uint32_t auto_car_wheel = 0;
     std::array<int, 64> plex_slots{}, subsonic_slots{};
@@ -545,6 +547,7 @@ struct Runtime {
     void resolve_game_audio_natives();
     void install_game_audio();
     void setup_ad_break();
+    void cancel_ad_break();
     void set_vehicle(const RadioSource* source);
     void attach_controller(void* handle);
     void sync_extra_stations();
@@ -1550,7 +1553,7 @@ void Runtime::publish(const sr_state& state)
         (!g_cfg.pause_unfocused || (state.flags & SR_FOCUSED));
     const bool state_valid = (state.flags & SR_VALID) != 0;
     current_custom_hash = selected_custom_hash(state.reserved);
-    ad_hash = current_custom_hash;
+    if (!ad_break.active()) ad_hash = current_custom_hash;
     if (separate_stations && state_valid && custom_selected) {
         const std::uint32_t wheel = state.reserved;
         if (wheel != auto_car_wheel) auto_car_source = -1;
@@ -1676,8 +1679,17 @@ void Runtime::publish(const sr_state& state)
         ring_capture_ok = sp.target == 1 && sp.found && sp.desktop_app && !spotcap_failed(1);
     }
     const bool want_parked_ring = parked_spotify && parked_ok && ring_capture_ok;
+    if (!want_parked_ring) parked_ring_failed = false;
+    if (parked_ring_active && !g_engine.parked_speaker_active()) {
+        // The engine rejected the local output or stopped the parked speaker; always hand the
+        // game's audio ring back so the title's readers are not left muted.
+        game_feed_end_parked(true);
+        parked_ring_active = false;
+        parked_ring_failed = true;
+        log_line("spotify: parked speaker stopped; game sound resumed");
+    }
     if (parked_spotify && parked_ok) g_engine.request_media();
-    if (want_parked_ring) {
+    if (want_parked_ring && !parked_ring_failed) {
         if (!parked_ring_active) {
             unsigned depth = 0;
             if (game_feed_begin_parked(&depth)) {
@@ -1688,6 +1700,7 @@ void Runtime::publish(const sr_state& state)
         }
     } else if (parked_ring_active) {
         g_engine.set_parked_speaker(false);
+        game_feed_end_parked(true);
         parked_ring_active = false;
         log_line("spotify: parked speaker handed back to the game");
     }
@@ -1876,8 +1889,12 @@ void Runtime::publish(const sr_state& state)
     // Ad/news breaks (#106): while Custom plays through the game, the game can play its own advert
     // or news bulletin between our songs. The roll runs once per song near its end; an active break
     // owns the hold and songs-only switch until it ends or is dropped.
-    if (!game_feed_active && ad_break.active()) ad_break.cancel();
-    if (ad_break.active() && ad_hash != current_custom_hash) ad_break.cancel();
+    if (!game_feed_active && ad_break.active()) cancel_ad_break();
+    const int ad_engine_station = g_engine.station_index();
+    if (ad_break.active() && (ad_hash != current_custom_hash || ad_engine_station != ad_station)) {
+        log_line("break: dropped (source or station changed)");
+        cancel_ad_break();
+    }
     ad_tuned = game_feed_active && g_cfg.wheel_mode && custom_selected &&
                (state.flags & SR_INTERIOR) != 0;
     ad_break.set_chance(g_cfg.ad_breaks);
@@ -1890,8 +1907,11 @@ void Runtime::publish(const sr_state& state)
         g_engine.now_timing(ad_pos, ad_len);
         const bool ad_ready = native_music_only && native_track_sound && native_skip_forward &&
                               native_track_duration && native_track_remaining && block.native;
+        const bool ad_was_active = ad_break.active();
         ad_break.tick(ad_dt, ad_tuned && running && !controls.user_paused(), ad_pos, ad_len,
                       g_engine.now_playing_seq(), ad_ready);
+        if (!ad_was_active && ad_break.active()) ad_station = ad_engine_station;
+        else if (!ad_break.active()) ad_station = -1;
     }
     accept_lists();
     const uint64_t remember_now = platform::ticks();
@@ -2340,6 +2360,18 @@ void Runtime::setup_ad_break()
     ad_break.set_actions(std::move(actions));
 }
 
+void Runtime::cancel_ad_break()
+{
+    if (!ad_break.active()) return;
+    const bool on_air = ad_break.state() == fm::AdBreak::State::on_air;
+    const float left = on_air ? native_track_left(ad_hash) : 0.0f;
+    ad_break.cancel();
+    ad_station = -1;
+    if (on_air && left > 0.0f && skip_radio_forward(left + 0.2f))
+        log_line("break: skipped the rest of the advert/news (%.1f s)", left);
+    ad_hash = current_custom_hash;
+}
+
 void Runtime::set_music_only(bool on)
 {
     if (!native_music_only || !block.native) return;
@@ -2390,6 +2422,7 @@ void Runtime::install_game_audio()
         g_engine.set_parked_speaker(false);
         game_feed_end_parked(false);
         parked_ring_active = false;
+        parked_ring_failed = false;
     }
     track_lengths_last = custom_left_last = 0;
     last_custom_len = -1.0f;
@@ -2554,7 +2587,11 @@ void Runtime::take_input(const input::Frame& frame, uint32_t flags)
     const auto effects = controls.tick(frame, context);
     if (effects.toggle_custom) last_custom = !last_custom;
     if (effects.pause_changed) controls.set_user_paused(effects.paused);
-    if (effects.source_changed) remember(g_engine.station_index(), true);
+    if (effects.source_changed) {
+        if (ad_break.active()) log_line("break: dropped (source changed)");
+        cancel_ad_break();
+        remember(g_engine.station_index(), true);
+    }
     if (effects.track_changed) {
         skip_pending.store(true);
         skip_request_ms = platform::ticks();

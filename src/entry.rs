@@ -75,33 +75,16 @@ unsafe extern "C" fn on_overlay(_user: usize, surface: *const Overlay) {
     }
 }
 
-unsafe extern "C" fn on_key(
-    _user: usize,
-    vk: u8,
-    down: bool,
-    repeats: u16,
-    modifiers: u8,
-) -> bool {
+unsafe extern "C" fn on_key(_user: usize, vk: u8, down: bool, repeats: u16, modifiers: u8) -> bool {
     crate::input::key_event(vk, down, repeats, modifiers);
     crate::menu::active()
 }
 
-unsafe extern "C" fn on_mouse(
-    _user: usize,
-    buttons: u8,
-    dx: i32,
-    dy: i32,
-    wheel: i32,
-) -> bool {
+unsafe extern "C" fn on_mouse(_user: usize, buttons: u8, dx: i32, dy: i32, wheel: i32) -> bool {
     crate::menu::mouse_event(buttons, dx, dy, wheel)
 }
 
-unsafe extern "C" fn on_gamepad(
-    _user: usize,
-    slot: u32,
-    connected: bool,
-    pad: *mut Pad,
-) -> u32 {
+unsafe extern "C" fn on_gamepad(_user: usize, slot: u32, connected: bool, pad: *mut Pad) -> u32 {
     if pad.is_null() {
         return 0;
     }
@@ -191,9 +174,7 @@ pub unsafe extern "C" fn pengvin_mod_entry(
     set_logging(initial_logging);
 
     if (programs_api.run as usize) != 0 {
-        unsafe {
-            crate::youtube_set_host_programs(programs_api.ctx, programs_api.run as usize)
-        };
+        unsafe { crate::youtube_set_host_programs(programs_api.ctx, programs_api.run as usize) };
         if logging_enabled() {
             unsafe {
                 (log_fn)(

@@ -36,6 +36,7 @@ public:
     enum class State { idle, searching, on_air, back };
     static constexpr float kItemMin = 40.f, kItemMax = 120.f, kSongMin = 100.f, kSkipMax = 7200.f;
     static constexpr double kSearchMax = 2.0, kBackMax = 4.0, kHeardNeed = 0.2, kUnheardMax = 0.7;
+    static constexpr double kOnAirMax = 150.0;
 
     explicit AdBreak(std::uint64_t seed = 0)
         : rng_(seed ? seed : static_cast<std::uint64_t>(
@@ -129,6 +130,9 @@ public:
         case State::on_air: {
             if (!actions_.tuned || !actions_.tuned()) {
                 if (actions_.log) actions_.log("break: you left the station");
+            } else if (time_ > kOnAirMax) {
+                if (actions_.log)
+                    actions_.log("break: timed out after " + std::to_string(time_) + " s");
             } else if (actions_.item) {
                 const std::uint32_t h = actions_.item();
                 if (!h || h == last_item_) return;

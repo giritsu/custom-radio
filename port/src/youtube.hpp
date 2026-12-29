@@ -94,6 +94,7 @@ public:
 private:
     void* state_ = nullptr;  // Linux process groups and ffmpeg's stdout pipe
     unsigned long long started_ms_ = 0;
+    unsigned long long last_audio_ms_ = 0;
     bool has_sound_ = false;
 };
 
