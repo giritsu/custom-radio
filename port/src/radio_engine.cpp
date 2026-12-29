@@ -1090,7 +1090,8 @@ void RadioEngine::worker()
         const bool requested = spot && media_requested(st);
         // One slow frame (the game loading a part of the map) is not the game stopping: switching the feed off and on
         // for it made every stream take its place again, heard as the song jumping back and forth.
-        const bool play = requested && playing_ && platform::ticks() - hb_ms_.load() <= kAppHitchMs;
+        const bool play = requested && playing_ && !ad_hold_.load(std::memory_order_relaxed) &&
+                          platform::ticks() - hb_ms_.load() <= kAppHitchMs;
         if (!play) spotify_set_playing(false);
         spotify_set_active(requested ? media : 0);
         if (play) spotify_set_playing(true);
@@ -1651,6 +1652,17 @@ void RadioEngine::worker()
                 }
             } else if (played > 0) {
                 yt_fails = 0;
+            }
+            // An ad/news break holds here at the end of the song; the game plays its own advert or
+            // news bulletin and the next song starts when the break releases the hold (#106).
+            if (ad_hold_.load(std::memory_order_relaxed) && !is_stream(src_station)) {
+                while (ad_hold_.load(std::memory_order_relaxed) && !quit_ &&
+                       station_gen_.load() == src_gen && station_.load() == src_station)
+                    platform::sleep_ms(10);
+                if (quit_ || station_gen_.load() != src_gen || station_.load() != src_station) {
+                    src.reset();
+                    continue;
+                }
             }
             // Track finished (local) or stream dropped: open the next one.
             if (is_stream(src_station)) {

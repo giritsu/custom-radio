@@ -1,5 +1,6 @@
 mod audio;
 mod backend;
+mod beat_lights;
 mod double_tap;
 mod entry;
 mod input;
@@ -76,6 +77,7 @@ struct RadioSource {
     gain: f32,
     kind: u32,
     no_radio_vehicle: u32,
+    station_index: u32,
 }
 unsafe extern "C" {
     fn radio_adapter_create(
@@ -87,8 +89,8 @@ unsafe extern "C" {
         error_size: u32,
     ) -> *mut c_void;
     fn radio_adapter_tick(handle: *mut c_void, block: *const NativeBlock, source: *mut RadioSource);
+    fn radio_adapter_vehicle(handle: *mut c_void, source: *const RadioSource);
     fn radio_adapter_destroy(handle: *mut c_void);
-    fn radio_adapter_settings(handle: *mut c_void) -> u64;
 }
 struct Controller {
     audio: Box<Audio>,
@@ -315,6 +317,7 @@ fn sample(s: &Services, c: &mut Controller, source: RadioSource) -> Option<State
             z: c.camera[2],
         },
         flags,
+        reserved: source.station_index,
         receiver_volume: source.gain,
         radio_volume: s.radio_volume()?,
         timestamp_ns: now(),
@@ -353,6 +356,13 @@ fn sync_appearance(playback: &backend::PlaybackInfo) {
     if !station.is_empty() {
         station_label::set_name(station);
         metadata::set_station_name(station);
+    }
+    let count = (playback.extra_count as usize).min(playback.extra_hashes.len());
+    for index in 0..count {
+        let hash = playback.extra_hashes[index];
+        if hash != 0 {
+            station_label::set_station_name(hash, cstr_field(&playback.extra_names[index]));
+        }
     }
     wheel::sync_custom_logo(cstr_field(&playback.custom_logo));
     wheel::set_wheel_cover_mode(playback.wheel_cover);
@@ -425,17 +435,35 @@ pub(crate) fn tick(_frame: u32, _dt: f64, player: bool) {
         backend::publish(c.backend, &State::new());
         let (info, playback) = process_input(s, c.backend, observed_flags(s), None);
         world_mix::sync_playback(c.backend as *mut c_void, &playback);
+        beat_lights::sync_playback(&playback);
         wheel::publish(c.backend as *mut _, Some(&info), 0);
         metadata::publish(Some(info), 0);
         return;
     }
     let mut source = RadioSource::default();
     unsafe { radio_adapter_tick(c.backend as *mut _, &block(s), &mut source) };
-    meta::set_settings(unsafe { radio_adapter_settings(c.backend as *mut _) } as usize);
+    unsafe { radio_adapter_vehicle(c.backend as *mut _, &source) };
+    {
+        let mut entries = [backend::StationEntry::default(); 16];
+        let count = backend::stations_into(c.backend as usize, &mut entries);
+        let mut pairs = [(0u32, 0usize); 16];
+        let mut objects = [0u64; 16];
+        let mut object_count = 0usize;
+        for index in 0..count {
+            pairs[index] = (entries[index].hash, entries[index].settings as usize);
+            if entries[index].station != 0 && object_count < objects.len() {
+                objects[object_count] = entries[index].station;
+                object_count += 1;
+            }
+        }
+        meta::set_station_entries(&pairs[..count]);
+        beat_lights::sync_stations(&objects[..object_count]);
+    }
     let Some(state) = sample(s, c, source) else {
         backend::publish(c.backend, &State::new());
         let (info, playback) = process_input(s, c.backend, observed_flags(s), None);
         world_mix::sync_playback(c.backend as *mut c_void, &playback);
+        beat_lights::sync_playback(&playback);
         wheel::publish(c.backend as *mut _, Some(&info), 0);
         metadata::publish(Some(info), 0);
         return;
@@ -443,6 +471,7 @@ pub(crate) fn tick(_frame: u32, _dt: f64, player: bool) {
     backend::publish(c.backend, &state);
     let (info, playback) = process_input(s, c.backend, state.flags, Some(&source));
     world_mix::sync_playback(c.backend as *mut c_void, &playback);
+    beat_lights::sync_playback(&playback);
     if let Some(ped) = s.native(c.ped, &[]) {
         let on_foot = source.no_radio_vehicle != 0
             || s.native(c.ped_on_foot, &[ped[0], ped[1]])
@@ -457,6 +486,7 @@ pub(crate) fn shutdown() {
     let _life = LIFETIME.write().unwrap_or_else(|error| error.into_inner());
     let services_ref = services::get();
     world_mix::shutdown();
+    beat_lights::shutdown();
     double_tap::reset();
     HOOK_GATE.store(0, std::sync::atomic::Ordering::Release);
     if let Some(s) = services_ref {
@@ -493,6 +523,7 @@ pub(crate) fn initialize(s: Services, hooks: &Hooks) -> bool {
         || !meta::stage(&s, hooks)
         || !station_label::stage(&s, hooks)
         || !metadata::stage(&s, hooks)
+        || !beat_lights::stage(&s, hooks)
         || !world_mix::stage(&s, hooks)
     {
         return false;

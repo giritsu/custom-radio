@@ -3,7 +3,7 @@
 use crate::{
     LIFETIME, SERVICES, Services,
     backend::{Info, now, radio_on},
-    title::{HOOK_GATE, STATION_KEY},
+    title::HOOK_GATE,
 };
 use pengvin_mod::hooks::{Hooks, Regs};
 use std::{
@@ -136,6 +136,11 @@ fn active_station_bytes(ui: &Ui) -> Vec<u8> {
         ui.station.clone()
     }
 }
+/// Station hash list changed (separate stations registered/removed): cached entity lookups are stale.
+pub fn invalidate_station_cache() {
+    STATION_CACHE_GEN.fetch_add(1, Ordering::Release);
+}
+
 pub fn validate(s: &Services) -> bool {
     [
         (
@@ -226,9 +231,9 @@ pub fn stage(s: &Services, hooks: &Hooks) -> bool {
     }
     true
 }
-fn song_entity_is_custom(s: &Services, entity: usize) -> bool {
+fn song_entity_station(s: &Services, entity: usize) -> u32 {
     if entity == 0 {
-        return false;
+        return 0;
     }
     let mut station: u32 = 0;
     let args = [&mut station as *mut u32 as u64, entity as u64];
@@ -242,10 +247,11 @@ fn song_entity_is_custom(s: &Services, entity: usize) -> bool {
             &mut result,
             &mut signal,
         )
-    } {
-        station == STATION_KEY
+    } && crate::meta::is_custom_hash(station)
+    {
+        station
     } else {
-        false
+        0
     }
 }
 fn cached_custom(s: &Services, entity: usize, at: u64) -> bool {
@@ -259,12 +265,11 @@ fn cached_custom(s: &Services, entity: usize, at: u64) -> bool {
         && c_gen == cache_gen
         && at.saturating_sub(c_at) <= 25_000_000
     {
-        return c_station == STATION_KEY;
+        return c_station != 0;
     }
-    let custom = song_entity_is_custom(s, entity);
-    let station = if custom { STATION_KEY } else { 0 };
+    let station = song_entity_station(s, entity);
     STATION_CACHE.with(|cache| cache.set((lo, hi, cache_gen, station, at)));
-    custom
+    station != 0
 }
 unsafe extern "C" fn song_before(_user: usize, regs: *mut Regs) {
     let Some(_life) = crate::services::hook_guard() else {
@@ -597,6 +602,7 @@ unsafe extern "C" fn layout(_user: usize, regs: *mut Regs) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::STATION_KEY;
     use crate::tests::{put, registry_services};
     use std::{cell::RefCell, ffi::CStr};
 
@@ -823,10 +829,10 @@ mod tests {
         }
         let mut s = crate::tests::registry_services();
         s.memory.call_win64 = station_call;
-        assert!(super::song_entity_is_custom(&s, 0x1000));
-        assert!(!super::song_entity_is_custom(&s, 0x2000));
-        assert!(!super::song_entity_is_custom(&s, 0x3000));
-        assert!(!super::song_entity_is_custom(&s, 0));
+        assert!(super::song_entity_station(&s, 0x1000) != 0);
+        assert!(super::song_entity_station(&s, 0x2000) == 0);
+        assert!(super::song_entity_station(&s, 0x3000) == 0);
+        assert!(super::song_entity_station(&s, 0) == 0);
         let mut regs = Regs::default();
         regs.rax = 0x1234;
         SONG_CUSTOM.with(|value| value.set(true));

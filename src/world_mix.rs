@@ -69,12 +69,22 @@ static FALLBACK_CAR: AtomicU64 = AtomicU64::new(0);
 static FALLBACK_PLACE: AtomicU64 = AtomicU64::new(0);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static PLACE_MUSIC: AtomicBool = AtomicBool::new(false);
+static APP_SOURCE: AtomicBool = AtomicBool::new(false);
+static APP_YOURS: AtomicBool = AtomicBool::new(false);
+fn custom_pickable() -> bool {
+    !APP_SOURCE.load(Ordering::Relaxed) || APP_YOURS.load(Ordering::Relaxed)
+}
 const KEEP_MAX: usize = 32;
 static KEEP: [AtomicU32; KEEP_MAX] = [const { AtomicU32::new(0) }; KEEP_MAX];
 static KEEP_N: AtomicUsize = AtomicUsize::new(0);
 static PLACE_ANSWERS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 static PLACES_SAID: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 static MEMORY: OnceLock<MemoryApi> = OnceLock::new();
+
+/// The cloned station object the title is currently using for Custom (shared with beat hooks).
+pub(crate) fn is_custom_station(station: u64) -> bool {
+    station != 0 && station == CUSTOM.load(Ordering::Acquire)
+}
 
 // Whose radio the game is picking or tuning for (the tune hook records it for the pickers on the
 // same thread, like upstream's WorldPick). Traffic, parked cars and places keep the world-mix
@@ -311,6 +321,17 @@ fn apply_station(station: u64, who: u64, what: u64, place: bool, whose: WorldPic
         return station;
     }
     let custom = CUSTOM.load(Ordering::Acquire);
+    // App-backed sources (Spotify/Apple Music/TIDAL/Media app) are one player, yours: other
+    // radios may only be handed Custom while your own radio is playing it (PR #150).
+    if !custom_pickable() {
+        if station == custom && custom != 0 {
+            let alt = fallback_for(place);
+            if alt != 0 && alt != custom {
+                return alt;
+            }
+        }
+        return station;
+    }
     if custom != 0 && station != custom {
         record_fallback(place, station);
     }
@@ -443,6 +464,9 @@ fn place_pick(station: u64, who: u64, what: u64) -> u64 {
     let Some(_life) = services::hook_guard() else {
         return station;
     };
+    if !custom_pickable() {
+        return station;
+    }
     let key = pick_key(who, what, station) | 1;
     {
         let mut answers = PLACE_ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -869,6 +893,8 @@ pub fn sync_playback(runtime: *mut std::ffi::c_void, playback: &backend::Playbac
         Ordering::Release,
     );
     PLACE_MUSIC.store(playback.place_music != 0, Ordering::Release);
+    APP_SOURCE.store(playback.app_source != 0, Ordering::Release);
+    APP_YOURS.store(playback.app_yours != 0, Ordering::Release);
     let end = playback
         .place_keep
         .iter()
@@ -910,6 +936,8 @@ pub fn shutdown() {
     FALLBACK_PLACE.store(0, Ordering::Release);
     BASE.store(0, Ordering::Release);
     PLACE_MUSIC.store(false, Ordering::Release);
+    APP_SOURCE.store(false, Ordering::Release);
+    APP_YOURS.store(false, Ordering::Release);
     KEEP_N.store(0, Ordering::Release);
     PLACE_ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     PLACES_SAID.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -1060,6 +1088,26 @@ mod tests {
     }
     extern "C" fn fake_tid() -> u32 {
         0
+    }
+
+    #[test]
+    fn app_station_is_only_offered_to_world_radios_while_listening() {
+        HOOKED.store(true, Ordering::Release);
+        CUSTOM.store(0xCAFE_0001, Ordering::Release);
+        MODE.store(MODE_ANY, Ordering::Release);
+        SHARE.store(100, Ordering::Release);
+        CAR_SHARE.store(-1, Ordering::Release);
+        PLACE_SHARE.store(-1, Ordering::Release);
+        APP_SOURCE.store(true, Ordering::Release);
+        APP_YOURS.store(false, Ordering::Release);
+        let stock = 0x1100_0000u64;
+        assert_eq!(apply_station(stock, 11, 22, false, WorldPick::default()), stock);
+        APP_YOURS.store(true, Ordering::Release);
+        assert_eq!(apply_station(stock, 33, 44, false, WorldPick::default()), 0xCAFE_0001);
+        APP_SOURCE.store(false, Ordering::Release);
+        APP_YOURS.store(false, Ordering::Release);
+        assert_eq!(apply_station(stock, 55, 66, false, WorldPick::default()), 0xCAFE_0001);
+        shutdown();
     }
 
     #[test]

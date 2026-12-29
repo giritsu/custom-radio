@@ -25,8 +25,13 @@ const IMAGE: usize = 0x619dba0;
 const LIST: usize = 0x631b060;
 const NAMES: [u32; 3] = [0xf73ec61a, 0x9809dd82, 0x9cd9cb41];
 static TILE_DIAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static TILE_IMAGES: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+static TILE_IMAGES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static TILE_CONTEXT: AtomicUsize = AtomicUsize::new(0);
+const MIN_WHEEL_CELLS: u32 = 25;
+const MAX_WHEEL_CELLS: u32 = 64;
+fn wheel_cell_count_ok(cells: u32) -> bool {
+    (MIN_WHEEL_CELLS..=MAX_WHEEL_CELLS).contains(&cells)
+}
 const LOGO_CUSTOM: &[u8] = include_bytes!("../port/assets/custom.png");
 const LOGO_SPOTIFY: &[u8] = include_bytes!("../port/assets/spotify.png");
 const LOGO_APPLE: &[u8] = include_bytes!("../port/assets/apple_music.png");
@@ -376,7 +381,7 @@ fn remeasure_tile(s: &Services, cached: Tile) -> Option<Tile> {
     if s.ptr(cached.list)? != s.host.base + LIST
         || s.u32(cached.list + 0x80)? != SCREEN
         || s.u32(cached.list + 0x134)? != 0x01d5b133
-        || s.u32(cached.list + 0x1c4)? != 25
+        || !wheel_cell_count_ok(s.u32(cached.list + 0x1c4)?)
         || s.ptr(cached.list + 0x70)? != cached.viewport
         || s.ptr(cached.viewport)? != s.host.base + 0x6311690
     {
@@ -392,22 +397,20 @@ fn remeasure_tile(s: &Services, cached: Tile) -> Option<Tile> {
         cached.image,
     )
 }
-fn discover_tiles(s: &Services, r: &Registry) -> Option<[Option<Tile>; 2]> {
+fn discover_tiles(s: &Services, r: &Registry) -> Option<Vec<Tile>> {
     let list = widget(s, r, r.list, LIST, 0x01d5b133)?;
-    // 23 broadcast stations plus the two wraparound cells. A different list is
-    // not the new station's carousel and must not be painted or rebound.
-    if s.u32(list + 0x1c4)? != 25 {
+    // 23 broadcast stations plus our stations and the two wraparound cells.
+    if !wheel_cell_count_ok(s.u32(list + 0x1c4)?) {
         return None;
     }
     let viewport = s.ptr(list + 0x70)?;
     if s.ptr(viewport)? != s.host.base + 0x6311690 {
         return None;
     }
-    // Custom Radio is appended at the end of the 23-station list, so the 25-cell
-    // carousel can legitimately contain both the primary cell and its wraparound
-    // twin in a distinct cell container. Duplicate empty images inside the same
-    // cell/content or more than two empty cells still fail closed.
-    let mut slots: [Option<(usize, usize, usize)>; 2] = [None, None];
+    // Our wheel stations get an empty logo binding in the title's UI table, so each
+    // appears as an empty image cell in the carousel (plus possible wraparound twins).
+    // Duplicate empty images inside the same cell/content still fail closed.
+    let mut slots: Vec<(usize, usize, usize)> = Vec::new();
     for index in &r.images {
         let w = widget(s, r, *index, IMAGE, 0xfdfa48e7)?;
         if s.u64(w + 0x178)? != 0 {
@@ -418,19 +421,16 @@ fn discover_tiles(s: &Services, r: &Registry) -> Option<[Option<Tile>; 2]> {
         if s.ptr(cell + 0x70) != Some(list) {
             continue;
         }
-        if slots[0].is_none() {
-            slots[0] = Some((w, content, cell));
-        } else if slots[1].is_none() {
-            let (_, prev_content, prev_cell) = slots[0].unwrap();
-            if content == prev_content || cell == prev_cell {
-                return None;
-            }
-            slots[1] = Some((w, content, cell));
-        } else {
+        if slots.iter().any(|&(_, prev_content, prev_cell)| content == prev_content || cell == prev_cell)
+        {
             return None;
         }
+        if slots.len() >= MAX_WHEEL_CELLS as usize {
+            return None;
+        }
+        slots.push((w, content, cell));
     }
-    if slots[0].is_none() {
+    if slots.is_empty() {
         if !TILE_DIAG.swap(true, Ordering::Relaxed)
             && let Some(services) = crate::SERVICES::get()
         {
@@ -449,17 +449,15 @@ fn discover_tiles(s: &Services, r: &Registry) -> Option<[Option<Tile>; 2]> {
         }
         return None;
     }
-    let mut out = [None; 2];
-    for (dst, src) in out.iter_mut().zip(slots) {
-        if let Some((image, content, cell)) = src {
-            *dst = Some(measure_tile(s, r.context, viewport, list, cell, content, image)?);
-        }
+    let mut out = Vec::with_capacity(slots.len());
+    for (image, content, cell) in slots {
+        out.push(measure_tile(s, r.context, viewport, list, cell, content, image)?);
     }
     Some(out)
 }
 #[cfg(test)]
 fn tile(s: &Services, r: &Registry) -> Option<Tile> {
-    discover_tiles(s, r)?[0]
+    discover_tiles(s, r)?.into_iter().next()
 }
 pub fn selected(s: &Services, context: usize) -> Option<bool> {
     REGISTRY.with(|r| {
@@ -467,15 +465,15 @@ pub fn selected(s: &Services, context: usize) -> Option<bool> {
         let r = r.as_ref()?;
         (r.context == context).then_some(())?;
         let tiles = discover_tiles(s, r)?;
-        Some(tiles.into_iter().flatten().any(|t| t.selected))
+        Some(tiles.iter().any(|t| t.selected))
     })
 }
-fn store_tile_atoms(tiles: &[Option<Tile>; 2]) {
-    TILE_IMAGES[0].store(tiles[0].map_or(0, |t| t.image), Ordering::Relaxed);
-    TILE_IMAGES[1].store(tiles[1].map_or(0, |t| t.image), Ordering::Relaxed);
-    let ctx = tiles[0]
-        .or(tiles[1])
-        .map_or(0, |t| t.context);
+fn store_tile_atoms(tiles: &[Tile]) {
+    if let Ok(mut images) = TILE_IMAGES.lock() {
+        images.clear();
+        images.extend(tiles.iter().map(|t| t.image));
+    }
+    let ctx = tiles.first().map_or(0, |t| t.context);
     TILE_CONTEXT.store(ctx, Ordering::Relaxed);
 }
 pub fn update(s: &Services, context: usize) -> Option<bool> {
@@ -488,20 +486,19 @@ pub fn update(s: &Services, context: usize) -> Option<bool> {
     if let Some(tiles) = tiles {
         store_tile_atoms(&tiles);
         if let Ok(mut art) = ART.try_lock() {
-            art.tiles = tiles;
+            art.tiles = tiles.clone();
         }
-        return Some(tiles.into_iter().flatten().any(|t| t.selected));
+        return Some(tiles.iter().any(|t| t.selected));
     }
     // Transient layout states while scrolling (e.g., another icon briefly unbound)
-    // must not wipe a still-valid cached Custom tile. Re-verify existing slots first.
+    // must not wipe a still-valid cached tile. Re-verify existing slots first.
     if let Ok(mut art) = ART.try_lock() {
-        let mut kept = [None; 2];
-        for (dst, prev) in kept.iter_mut().zip(art.tiles) {
-            if let Some(prev) = prev {
-                *dst = remeasure_tile(s, prev);
-            }
-        }
-        art.tiles = kept;
+        let kept: Vec<Tile> = art
+            .tiles
+            .iter()
+            .filter_map(|&prev| remeasure_tile(s, prev))
+            .collect();
+        art.tiles = kept.clone();
         store_tile_atoms(&kept);
     }
     None
@@ -514,10 +511,14 @@ pub fn tile_visible(s: &Services) -> bool {
     if context == 0 {
         return false;
     }
-    TILE_IMAGES.iter().any(|slot| {
-        let image = slot.load(Ordering::Relaxed);
-        image != 0 && visible(s, image, context + 0x18)
-    })
+    TILE_IMAGES
+        .lock()
+        .map(|images| {
+            images.iter().any(|&image| {
+                image != 0 && visible(s, image, context + 0x18)
+            })
+        })
+        .unwrap_or(false)
 }
 struct Art {
     revision: u64,
@@ -537,7 +538,7 @@ struct Art {
     custom_logo_uploaded: Option<u64>,
     source_media: u32,
     flags: u32,
-    tiles: [Option<Tile>; 2],
+    tiles: Vec<Tile>,
 }
 impl Art {
     fn logo_kind(&self) -> usize {
@@ -579,7 +580,7 @@ static ART: Mutex<Art> = Mutex::new(Art {
     custom_logo_uploaded: None,
     source_media: 0,
     flags: 0,
-    tiles: [None, None],
+    tiles: Vec::new(),
 });
 pub fn publish(runtime: *mut c_void, info: Option<&Info>, flags: u32) {
     let Ok(mut art) = ART.try_lock() else { return };
@@ -829,21 +830,21 @@ pub extern "C" fn draw(o: &Overlay) {
         // Re-measure live scroll geometry and visibility on every render frame
         // so the logo glides smoothly with the carousel across station switches
         // and never disappears between layout hooks.
-        let mut live_tiles = [None; 2];
+        let mut live_tiles: Vec<Tile> = Vec::with_capacity(art.tiles.len());
         let mut any_visible = false;
         let mut changed = false;
-        for (dst, cached) in live_tiles.iter_mut().zip(art.tiles.iter_mut()) {
-            if let Some(prev) = *cached {
-                if let Some(fresh) = remeasure_tile(s, prev) {
-                    *cached = Some(fresh);
-                    if fresh.visible {
-                        *dst = Some(fresh);
-                        any_visible = true;
-                    }
-                } else {
-                    *cached = None;
-                    changed = true;
+        let mut index = 0usize;
+        while index < art.tiles.len() {
+            if let Some(fresh) = remeasure_tile(s, art.tiles[index]) {
+                art.tiles[index] = fresh;
+                if fresh.visible {
+                    live_tiles.push(fresh);
+                    any_visible = true;
                 }
+                index += 1;
+            } else {
+                art.tiles.remove(index);
+                changed = true;
             }
         }
         if changed {
@@ -860,7 +861,7 @@ pub extern "C" fn draw(o: &Overlay) {
             let kind = art.logo_kind();
             load_logo(o, &mut art, kind);
             sync_cover(o, &mut art);
-            for t in live_tiles.into_iter().flatten() {
+            for t in live_tiles {
                 let r = t.rect;
                 let c = t.clip;
                 if r.x + r.w <= c.x || r.x >= c.x + c.w {
@@ -914,7 +915,7 @@ mod tests {
             custom_logo_uploaded: Some(0),
             source_media: 0,
             flags: on,
-            tiles: [None, None],
+            tiles: Vec::new(),
         };
         assert_eq!(art.image_key(true), COVER_KEY);
         assert!(art.uses_canvas(true));
@@ -1095,12 +1096,12 @@ mod tests {
         assert!(fields(&s, context, slots, count).is_some());
         // Both primary and wraparound twin cells in distinct containers are accepted.
         let found = REGISTRY.with(|r| discover_tiles(&s, r.borrow().as_ref().unwrap())).unwrap();
-        assert!(found[0].is_some() && found[1].is_some());
+        assert!(found.len() >= 2);
         assert_eq!(selected(&s, context), Some(true));
 
         // Live remeasure tracks smooth list scrolling without re-running layout().
         rect(list, 812., 64., 6184., 232.);
-        let moved = remeasure_tile(&s, found[0].unwrap()).unwrap();
+        let moved = remeasure_tile(&s, found[0]).unwrap();
         assert!(!moved.selected);
         assert!(moved.visible);
         assert!((moved.rect.x * 3840. - (2060. + 812. - 1308.)).abs() < 0.01);
@@ -1115,16 +1116,19 @@ mod tests {
         assert!(remeasure_tile(&s, moved).is_none());
         word(image_a + 0x178, 0);
 
-        // Three empty cells still fail closed as ambiguous.
+        // Separate stations add more empty (logo-less) cells: all of them are accepted.
         let cell_c = make(11, 0x6310470, 3);
         let content_c = make(12, 0x6310470, 0x9b7884f6);
         let image_c = make(13, IMAGE, 0xfdfa48e7);
         word(cell_c + 0x70, list);
         word(content_c + 0x70, cell_c);
         word(image_c + 0x70, content_c);
+        rect(content_c, 2060., 72., 216., 216.);
         REGISTRY.with(|r| *r.borrow_mut() = None);
         assert!(fields(&s, context, slots, count).is_some());
-        assert_eq!(selected(&s, context), None);
+        let found = REGISTRY.with(|r| discover_tiles(&s, r.borrow().as_ref().unwrap())).unwrap();
+        assert_eq!(found.len(), 3);
+        assert!(selected(&s, context).is_some());
     }
 
     #[test]

@@ -286,12 +286,20 @@ const std::string &Menu::setting(const Field &f) const {
 bool Menu::show_field(const Field &f, Tier tier) const {
     if (f.tier != tier || f.tier == Tier::ini) return false;
     auto get = [&](const char *name) -> const std::string & { return setting(*field(name)); };
-    if (f.key == "spotify_auto_car" || f.key == "spotify_keep_pause" || f.key == "spotify_exit_y")
-        return get("spotify") == "1" && audio_path() != AudioPath::game && upper(get("mode")) == "WHEEL";
+    if (f.key == "spotify_auto_car" || f.key == "spotify_keep_pause" || f.key == "spotify_exit_y" ||
+        f.key == "spotify_double_tap" || f.key == "spotify_parked_seconds" || f.key == "spotify_door_muffle") {
+        if (get("spotify") != "1" || audio_path() == AudioPath::game || upper(get("mode")) != "WHEEL")
+            return false;
+        if (f.key == "spotify_double_tap" || f.key == "spotify_parked_seconds" ||
+            f.key == "spotify_door_muffle")
+            return get("spotify_exit_y") == "1";
+        return true;
+    }
     if (f.key == "world_genre" || f.key == "world_share" || f.key == "place_music" || f.key == "music_boost") {
         if (audio_path() != AudioPath::game) return false;
         if (f.key == "world_share" || f.key == "place_music") return upper(get("world_genre")) == "ANY";
     }
+    if (f.key == "club_lights") return audio_path() == AudioPath::game;
     if (f.key == "level_target" || f.key == "level_mode") return get("level_songs") == "1";
     if (f.key == "spotify_player" || f.key == "spotify_launch" || f.key == "spotify_boost") {
         if (get("spotify") != "1") return false;

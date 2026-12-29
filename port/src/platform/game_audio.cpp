@@ -1,6 +1,8 @@
 // game_audio.cpp  --  see game_audio.hpp.
 #include "game_audio.hpp"
 #include "base.hpp"
+#include "beat_track.hpp"
+#include "song_part.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -120,7 +122,10 @@ bool load_index(const std::wstring& path, std::vector<std::pair<uint64_t, uint32
 // ---- song lengths ----
 constexpr size_t kStations = sizeof(kStationHashes) / sizeof(kStationHashes[0]);
 constexpr size_t kItems = sizeof(kCatalog) / sizeof(kCatalog[0]);
+constexpr size_t kMaxCustomFeeds = 8;
 std::atomic<float> g_custom_len{0.0f};
+std::atomic<float> g_extra_len[kMaxCustomFeeds];
+std::atomic<size_t> g_extra_count{0};
 std::atomic<float> g_station_len[kStations];
 
 std::atomic<unsigned long long> g_custom_song_ms{0};   // when Custom's current song started (tick time)
@@ -131,15 +136,26 @@ std::atomic<long long> g_dj_muted{0};
 // right now (Custom shares Back Country's songs), so the stream could be either.
 int is_custom_song(float len)
 {
-    const float c = g_custom_len.load();
-    // The game's length for the playing song is a little under the catalog's (about 0.05-0.1 s).
-    const float dc = std::fabs(c - len);
-    if (len <= 0 || c <= 0 || dc > kSameLength) return 0;
+    if (len <= 0) return 0;
+    // Separate stations each have their own hidden song length; match the closest custom station.
+    float best = 0.0f, dc = kSameLength + 1.0f;
+    const auto consider = [&](float c) {
+        if (c <= 0) return;
+        const float d = std::fabs(c - len);
+        if (d <= kSameLength && d < dc) {
+            best = c;
+            dc = d;
+        }
+    };
+    consider(g_custom_len.load());
+    const size_t extra = std::min(g_extra_count.load(std::memory_order_relaxed), kMaxCustomFeeds);
+    for (size_t i = 0; i < extra; ++i) consider(g_extra_len[i].load(std::memory_order_relaxed));
+    if (best <= 0) return 0;
     int result = 1;
     for (size_t i = 0; i < kStations; ++i) {
         const float v = g_station_len[i].load();
         if (v <= 0) continue;
-        if (std::fabs(v - c) < 0.02f) result = 2;            // the same song as Custom's, on a real station
+        if (std::fabs(v - best) < 0.02f) result = 2;         // the same song as Custom's, on a real station
         else if (std::fabs(v - len) <= dc) return 0;         // another station's song of nearly the same length
     }
     return result;
@@ -1120,7 +1136,21 @@ void game_audio_set_lengths(float custom, const float* stations, size_t n)
     for (size_t i = 0; i < kStations; ++i) g_station_len[i] = i < n ? stations[i] : 0.0f;
 }
 
+void game_audio_set_custom_lengths(float custom, const float* extra, size_t n)
+{
+    g_custom_len = custom;
+    const size_t count = std::min(n, kMaxCustomFeeds);
+    for (size_t i = 0; i < kMaxCustomFeeds; ++i)
+        g_extra_len[i] = i < count && extra ? extra[i] : 0.0f;
+    g_extra_count.store(count, std::memory_order_relaxed);
+}
+
 std::atomic<float> g_feed_boost{1.0f};
+
+// Club lights and dancers follow the beat and the calm/wild parts of what is written into the ring
+// (beat_track.hpp / song_part.hpp, PR #146). Fed while the 48 kHz samples are produced.
+BeatTracker g_beat;
+PartFinder g_part;
 
 void game_feed_set_boost_db(float db) { g_feed_boost = std::pow(10.0f, std::clamp(db, -12.0f, 18.0f) / 20.0f); }
 
@@ -1170,6 +1200,8 @@ void game_feed_push(const int16_t* in, size_t frames, unsigned rate, float gain)
         const float want = peak > kCeiling ? kCeiling / peak : 1.0f;
         g_lim_gain = want < g_lim_gain ? want : g_lim_gain + (want - g_lim_gain) * kLimRelease;
         for (int c = 0; c < 2; ++c) g_ring[w + c] = std::clamp(out[c] * g_lim_gain, -1.0f, 1.0f);
+        g_beat.sample(g_ring[w], g_ring[w + 1]);
+        g_part.sample(g_ring[w], g_ring[w + 1]);
         ++g_written;
         g_in_pos += step;
     }
@@ -1219,7 +1251,26 @@ void game_feed_flush()
 {
     std::lock_guard<std::mutex> lk(g_ring_mu);
     g_flush_at = g_written;
+    g_beat.restart();
     g_quiet_until = platform::ticks() + 4000;
+}
+
+void game_feed_new_song()
+{
+    std::lock_guard<std::mutex> lk(g_ring_mu);
+    if (g_written - g_flush_at > kRate * 2) g_beat.restart();
+}
+
+// Where the game is hearing the music now: the last decoded packet's cursor plus the real time since
+// it was dequeued (a packet holds ~20 ms; the beat is only needed to within one beat's phase).
+static double heard_frame_locked()
+{
+    const unsigned long long now = platform::ticks();
+    if (g_hand_ms && now - g_hand_ms < 500 && g_hand_cursor <= g_written) {
+        const double ahead = double(now - g_hand_ms) * (double(kRate) / 1000.0);
+        return std::min(double(g_written), double(g_hand_cursor) + ahead);
+    }
+    return double(g_written);
 }
 
 long long game_feed_depth()
@@ -1251,6 +1302,26 @@ bool game_audio_custom_heard(unsigned ms)
 {
     const unsigned long long t = g_last_heard.load();
     return t && platform::ticks() - t < ms;
+}
+
+extern "C" int game_feed_beat_now(float* bpm, float* next, int* bar)
+{
+    double at = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(g_ring_mu);
+        at = heard_frame_locked();
+    }
+    const Beat b = g_beat.at(at);
+    if (!b.ok) return 0;
+    if (bpm) *bpm = b.bpm;
+    if (next) *next = b.next;
+    if (bar) *bar = b.bar;
+    return 1;
+}
+
+extern "C" int game_feed_part_now()
+{
+    return g_part.part();
 }
 
 void game_audio_stats(long long* replaced, long long* missed)

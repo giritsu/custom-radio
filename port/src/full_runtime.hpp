@@ -1,5 +1,6 @@
 #pragma once
 struct NativeBlock;
+struct RadioSource;
 struct sr_output;
 struct sr_state;
 struct sr_info;
@@ -32,12 +33,15 @@ struct PlaybackInfo {
     float bar_x, bar_y, bar_w, bar_h, bar_text;
     uint32_t bar_color, lyrics_color;
     int32_t world_mode, world_share, car_share, place_share;
-    uint32_t place_music, wheel_cover, double_tap;
+    uint32_t place_music, wheel_cover, double_tap, club_lights, app_source, app_yours;
     char place_keep[128];
     char station[256];
     char source[256];
     char lyric[1024];
     char custom_logo[128];
+    uint32_t extra_count;
+    uint32_t extra_hashes[8];
+    char extra_names[8][64];
 };
 struct MenuHeader {
     uint32_t revision;
@@ -76,6 +80,8 @@ void* full_runtime_create(const char* data_dir, const sr_output* output,
                           char* error, uint32_t error_size);
 void full_runtime_destroy(void*);
 void full_runtime_frame(void*, const sr_state*);
+void full_runtime_vehicle(void*, const RadioSource*);
+void full_runtime_set_controller(void*, void* controller);
 void full_runtime_pause(void*, bool paused);
 int32_t full_runtime_command(void*, uint32_t);
 int32_t full_runtime_info(void*, sr_info*);

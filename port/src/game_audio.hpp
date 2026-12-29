@@ -31,6 +31,8 @@ size_t game_audio_station_count();
 uint32_t game_audio_station_hash(size_t i);
 // Song lengths in seconds (0 = none), from AUDIO::_GET_CURRENT_TRACK_DURATION, every game tick.
 void game_audio_set_lengths(float custom, const float* stations, size_t n);
+// Extra wheel stations (separate stations) each play their own hidden song: their current lengths.
+void game_audio_set_custom_lengths(float custom, const float* extra, size_t n);
 // Time left in Custom's hidden song (AUDIO::_GET_CURRENT_TRACK_TIME_REMAINING), every game tick.
 void game_audio_set_custom_left(float seconds);
 // Long show: the station whose show is Custom's hidden track (0 = none), so the show starting again is held too.
@@ -60,5 +62,11 @@ void game_audio_set_custom_playing(bool on);
 bool game_audio_custom_heard(unsigned ms);
 // For the log: streams replaced and packets of Custom's song that went through unchanged.
 void game_audio_stats(long long* replaced, long long* missed);
+
+// Beat and calm/wild part of the music written into the feed, for club lights and dancers (#146).
+// C linkage: world_mix.rs / beat_lights.rs calls these from the title's player hooks.
+extern "C" int game_feed_beat_now(float* bpm, float* next, int* bar);
+extern "C" int game_feed_part_now();
+extern "C" void game_feed_new_song();
 
 } // namespace fm

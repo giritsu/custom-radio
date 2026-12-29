@@ -87,6 +87,11 @@ struct Config {
     float now_playing_seconds = 4.0f, now_playing_x = 0.0165f, now_playing_y = 0.695f;
     int media_slider = 1;
     bool spotify_auto_car = false, spotify_keep_pause = false, spotify_exit_y = true;
+    bool spotify_double_tap = true;
+    int spotify_parked_seconds = 0;
+    int spotify_door_muffle = 35;
+    int ad_breaks = 0;   // % chance of a real game advert / news break after a song (#106)
+    bool club_lights = true;   // club lights and dancers follow Custom's beat/parts (#146)
     bool play_outside = true;
     float outside_range = 35.0f;
     float outside_volume = 0.7f;
@@ -97,6 +102,7 @@ struct Config {
     bool game_sound = true;
     float car_muffle = 0.5f;
     bool local_music = true;
+    bool separate_stations = false;   // each source becomes its own station on the radio wheel (restart)
     bool youtube = true;
     bool yt_auto_download = true, yt_auto_update = true;
     int yt_cache_mb = 2048;

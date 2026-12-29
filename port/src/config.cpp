@@ -247,6 +247,7 @@ Config parse_config(const std::string& text)
         else if (key == "APPLE_MUSIC_BOOST") c.apple_music_boost = static_cast<float>(std::atof(value.c_str()));
         else if (key == "APPLE_MUSIC_LAUNCH") c.apple_music_launch = std::atoi(value.c_str()) != 0;
         else if (key == "LOCAL_MUSIC") c.local_music = std::atoi(value.c_str()) != 0;
+        else if (key == "SEPARATE_STATIONS") c.separate_stations = std::atoi(value.c_str()) != 0;
         else if (key == "YOUTUBE") c.youtube = std::atoi(value.c_str()) != 0;
         else if (key == "PLEX") c.plex = std::atoi(value.c_str()) != 0;
         else if (key == "SUBSONIC") c.subsonic = std::atoi(value.c_str()) != 0;
@@ -291,6 +292,11 @@ Config parse_config(const std::string& text)
         else if (key == "SPOTIFY_AUTO_CAR") c.spotify_auto_car = std::atoi(value.c_str()) != 0;
         else if (key == "SPOTIFY_KEEP_PAUSE") c.spotify_keep_pause = std::atoi(value.c_str()) != 0;
         else if (key == "SPOTIFY_EXIT_Y") c.spotify_exit_y = std::atoi(value.c_str()) != 0;
+        else if (key == "SPOTIFY_DOUBLE_TAP") c.spotify_double_tap = std::atoi(value.c_str()) != 0;
+        else if (key == "SPOTIFY_PARKED_SECONDS") c.spotify_parked_seconds = std::clamp(std::atoi(value.c_str()), 0, 3600);
+        else if (key == "SPOTIFY_DOOR_MUFFLE") c.spotify_door_muffle = std::clamp(std::atoi(value.c_str()), 0, 80);
+        else if (key == "AD_BREAKS") c.ad_breaks = std::clamp(std::atoi(value.c_str()), 0, 100);
+        else if (key == "CLUB_LIGHTS") c.club_lights = std::atoi(value.c_str()) != 0;
         else if (key == "PLAY_OUTSIDE_CAR") c.play_outside = std::atoi(value.c_str()) != 0;
         else if (key == "OUTSIDE_RANGE") c.outside_range = bounded_setting("outside_range", value, c.outside_range);
         else if (key == "OUTSIDE_VOLUME") c.outside_volume = static_cast<float>(std::atof(value.c_str()));
