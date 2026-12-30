@@ -1060,19 +1060,18 @@ unsafe fn load_station_logo(o: &Overlay, art: &mut Art, slot: usize) {
 }
 /// Maps wheel tile layout positions to the visible custom stations (Custom when shown,
 /// then extra stations), using carousel geometry. Wraparound twins share the same slot.
-fn station_slots_for_layout(layouts: &[f32], count: usize) -> Vec<usize> {
-    let mut out = vec![0usize; layouts.len()];
+fn try_station_slots_for_layout(layouts: &[f32], count: usize) -> Option<Vec<usize>> {
     if count <= 1 || layouts.is_empty() {
-        return out;
+        return Some(vec![0usize; layouts.len()]);
     }
     let mut xs: Vec<f32> = layouts.iter().copied().filter(|x| x.is_finite()).collect();
     if xs.len() < 2 {
-        return out;
+        return None;
     }
     xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     xs.dedup_by(|a, b| (*a - *b).abs() < 0.5);
     if xs.len() < 2 {
-        return out;
+        return None;
     }
     let mut spacing = f32::INFINITY;
     for pair in xs.windows(2) {
@@ -1082,40 +1081,139 @@ fn station_slots_for_layout(layouts: &[f32], count: usize) -> Vec<usize> {
         }
     }
     if !spacing.is_finite() || spacing < 1.0 {
-        return out;
+        return None;
     }
-    let total = STOCK_WHEEL_STATIONS + count;
-    let residues: Vec<usize> = layouts
+    let origin = xs[0];
+    let qs: Vec<i64> = layouts
         .iter()
         .map(|x| {
-            let q = if x.is_finite() {
-                (*x / spacing).round() as i64
+            if x.is_finite() {
+                ((*x - origin) / spacing).round() as i64
             } else {
                 0
-            };
-            q.rem_euclid(total as i64) as usize
+            }
         })
         .collect();
-    let mut unique = residues.clone();
+    let mut unique = qs.clone();
     unique.sort_unstable();
     unique.dedup();
-    if unique.len() == count {
-        for shift in 0..total {
-            if residues.iter().all(|r| {
-                let s = (r + shift) % total;
-                s >= STOCK_WHEEL_STATIONS
-            }) {
-                for (index, r) in residues.iter().enumerate() {
-                    out[index] = (r + shift) % total - STOCK_WHEEL_STATIONS;
+    if unique.len() >= count {
+        // The custom stations sit in one contiguous block on the carousel; find its run
+        // directly so the mapping does not depend on whether stock count is 22 or 23 or
+        // whether `origin` is an integer multiple of `spacing`.
+        for start in 0..=unique.len() - count {
+            let q0 = unique[start];
+            let q1 = unique[start + count - 1];
+            if q1 - q0 != (count - 1) as i64 {
+                continue;
+            }
+            let max_left = unique[..start].iter().copied().max();
+            let min_right = unique[start + count..].iter().copied().min();
+            let mut out = Vec::with_capacity(layouts.len());
+            let mut ok = true;
+            for &q in &qs {
+                if q >= q0 && q <= q1 {
+                    out.push((q - q0) as usize);
+                } else if q < q0 {
+                    // Wraparound twin(s) immediately before stock slot 0 represent the tail
+                    // of the custom block (max_left -> count - 1, etc.).
+                    let delta = max_left.map_or(0, |m| m - q);
+                    if delta >= 0 && (delta as usize) < count {
+                        out.push(count - 1 - delta as usize);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    let delta = min_right.map_or(0, |m| q - m);
+                    if delta >= 0 && (delta as usize) < count {
+                        out.push(delta as usize);
+                    } else {
+                        ok = false;
+                        break;
+                    }
                 }
-                return out;
+            }
+            if ok {
+                return Some(out);
             }
         }
     }
-    for (index, slot) in out.iter_mut().enumerate() {
-        *slot = index.min(count - 1);
+    let total = STOCK_WHEEL_STATIONS + count;
+    let residues: Vec<usize> = qs
+        .iter()
+        .map(|&q| q.rem_euclid(total as i64) as usize)
+        .collect();
+    let mut unique_res = residues.clone();
+    unique_res.sort_unstable();
+    unique_res.dedup();
+    if unique_res.len() == count {
+        for shift in 0..total {
+            if residues
+                .iter()
+                .all(|r| (r + shift) % total >= STOCK_WHEEL_STATIONS)
+            {
+                return Some(
+                    residues
+                        .iter()
+                        .map(|r| (r + shift) % total - STOCK_WHEEL_STATIONS)
+                        .collect(),
+                );
+            }
+        }
     }
-    out
+    None
+}
+
+fn assign_station_slots(
+    layouts: &[f32],
+    count: usize,
+    selected_tile: Option<usize>,
+    active_slot: usize,
+    radio_on: bool,
+) -> Vec<usize> {
+    if let Some(slots) = try_station_slots_for_layout(layouts, count) {
+        return slots;
+    }
+    if layouts.len() == 1 {
+        let slot = if radio_on && count > 1 && active_slot < count {
+            active_slot
+        } else {
+            0
+        };
+        return vec![slot];
+    }
+    if radio_on
+        && count > 1
+        && active_slot < count
+        && let Some(sel) = selected_tile
+        && let Some(&sel_x) = layouts.get(sel)
+        && sel_x.is_finite()
+    {
+        let mut xs: Vec<f32> = layouts.iter().copied().filter(|x| x.is_finite()).collect();
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        xs.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+        let spacing = xs
+            .windows(2)
+            .map(|p| p[1] - p[0])
+            .filter(|&d| d > 0.5)
+            .fold(f32::INFINITY, f32::min);
+        if spacing.is_finite() && spacing >= 1.0 {
+            return layouts
+                .iter()
+                .map(|&x| {
+                    if !x.is_finite() {
+                        return active_slot;
+                    }
+                    let delta = ((x - sel_x) / spacing).round() as i64;
+                    (active_slot as i64 + delta).rem_euclid(count as i64) as usize
+                })
+                .collect();
+        }
+    }
+    (0..layouts.len())
+        .map(|index| index.min(count.saturating_sub(1)))
+        .collect()
 }
 unsafe fn load_logo(o: &Overlay, art: &mut Art, kind: usize) {
     if kind >= LOGOS.len() {
@@ -1222,16 +1320,14 @@ pub extern "C" fn draw(o: &Overlay) {
         // Re-measure live scroll geometry and visibility on every render frame
         // so the logo glides smoothly with the carousel across station switches
         // and never disappears between layout hooks.
-        let mut live_tiles: Vec<Tile> = Vec::with_capacity(art.tiles.len());
-        let mut any_visible = false;
+        let mut live_indices: Vec<usize> = Vec::with_capacity(art.tiles.len());
         let mut changed = false;
         let mut index = 0usize;
         while index < art.tiles.len() {
             if let Some(fresh) = remeasure_tile(s, art.tiles[index]) {
                 art.tiles[index] = fresh;
                 if fresh.visible {
-                    live_tiles.push(fresh);
-                    any_visible = true;
+                    live_indices.push(index);
                 }
                 index += 1;
             } else {
@@ -1242,14 +1338,25 @@ pub extern "C" fn draw(o: &Overlay) {
         if changed {
             store_tile_atoms(&art.tiles);
         }
-        if !any_visible {
+        if live_indices.is_empty() {
             return;
         }
-        let layouts: Vec<f32> = live_tiles.iter().map(|tile| tile.layout_x).collect();
-        let slots = station_slots_for_layout(&layouts, art.station_logos.len());
+        // Map slots across ALL carousel tiles (not only currently visible ones), so
+        // wheels with more stations than fit on screen (e.g. 28 stations) keep exact
+        // slot indices for every station and wraparound twin.
+        let all_layouts: Vec<f32> = art.tiles.iter().map(|tile| tile.layout_x).collect();
+        let selected_tile = art.tiles.iter().position(|t| t.selected);
+        let all_slots = assign_station_slots(
+            &all_layouts,
+            art.station_logos.len(),
+            selected_tile,
+            art.active_slot,
+            radio_on(art.flags),
+        );
         unsafe {
             sync_cover(o, &mut art);
-            for (tile_index, t) in live_tiles.iter().enumerate() {
+            for tile_index in live_indices {
+                let t = art.tiles[tile_index];
                 let r = t.rect;
                 let c = t.clip;
                 if r.x + r.w <= c.x || r.x >= c.x + c.w {
@@ -1266,7 +1373,7 @@ pub extern "C" fn draw(o: &Overlay) {
                     c.w * o.width,
                     c.h * o.height,
                 );
-                let slot = slots.get(tile_index).copied().unwrap_or(0);
+                let slot = all_slots.get(tile_index).copied().unwrap_or(0);
                 let (own_logo, has_logo) = art
                     .station_logos
                     .get(slot)
@@ -1602,7 +1709,7 @@ mod tests {
             .collect();
         layouts.push(offset - spacing);
         assert_eq!(
-            station_slots_for_layout(&layouts, 5),
+            try_station_slots_for_layout(&layouts, 5).unwrap(),
             vec![0, 1, 2, 3, 4, 4]
         );
         // Custom hidden: extras take slots 22..25 of a 26-entry wheel.
@@ -1610,11 +1717,37 @@ mod tests {
             .map(|slot| offset + slot as f32 * spacing)
             .collect();
         hidden.push(offset - spacing);
-        assert_eq!(station_slots_for_layout(&hidden, 4), vec![0, 1, 2, 3, 3]);
+        assert_eq!(
+            try_station_slots_for_layout(&hidden, 4).unwrap(),
+            vec![0, 1, 2, 3, 3]
+        );
         // A single station (and its twin) always maps to Custom's slot.
         assert_eq!(
-            station_slots_for_layout(&[100.0, 100.0 - 23.0 * spacing], 1),
+            try_station_slots_for_layout(&[100.0, 100.0 - 23.0 * spacing], 1).unwrap(),
             vec![0, 0]
+        );
+        // 28 separate stations with 23 stock stations and unaligned origin still map
+        // identically, including the left wraparound twin of station 27 (slot 27).
+        let base = 1357.0f32;
+        let mut many: Vec<f32> = (23..51).map(|slot| base + slot as f32 * spacing).collect();
+        many.push(base - spacing);
+        let mapped = try_station_slots_for_layout(&many, 28).unwrap();
+        let mut expected: Vec<usize> = (0..28).collect();
+        expected.push(27);
+        assert_eq!(mapped, expected);
+        // Fallback anchor when only a subset of tiles is available while scrolling.
+        let subset = vec![
+            base + 11.0 * spacing,
+            base + 12.0 * spacing,
+            base + 13.0 * spacing,
+        ];
+        assert_eq!(
+            assign_station_slots(&subset, 28, Some(1), 12, true),
+            vec![11, 12, 13]
+        );
+        assert_eq!(
+            assign_station_slots(&[base + 7.0 * spacing], 28, Some(0), 7, true),
+            vec![7]
         );
     }
 
