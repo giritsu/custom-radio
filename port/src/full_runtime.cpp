@@ -1833,7 +1833,12 @@ void Runtime::publish(const sr_state& state)
         !world_genre.empty() && world_genre != "none" && world_genre != "off" && world_genre != "0" &&
         (world_genre != "any" || g_cfg.world_share > 0 || g_cfg.car_share > 0 || g_cfg.place_share > 0);
     const bool heard = world_mix_on && game_audio_custom_heard(3500);
-    const bool custom_here = custom_selected || heard || (parked_spotify && parked_ok);
+    // A short window tells whether a world radio is still actively reading Custom's stream.
+    // The long 3500 ms holdover protects decoded feeds from running dry, but must not keep a
+    // desktop streaming app playing after the player tunes away from Custom.
+    const bool heard_now = world_mix_on && game_audio_custom_heard(250);
+    const bool parked_here = parked_spotify && parked_ok;
+    const bool custom_here = custom_selected || heard || parked_here;
     if (heard && !custom_selected && !heard_logged) {
         heard_logged = true;
         log_line("game-sound: Custom audio heard nearby; keeping the music feed active for world radios");
@@ -1879,6 +1884,9 @@ void Runtime::publish(const sr_state& state)
     bool audible = custom_here && running && !controls.user_paused();
     if (parked_spotify) audible = parked_ok && running && !controls.user_paused();
     g_engine.set_playing(audible);
+    g_engine.set_media_active(custom_selected || heard_now || parked_here);
+    if (was && !custom_selected && !heard_now && !parked_here && g_logging_enabled.load(std::memory_order_relaxed))
+        log_line("media: player tuned away from Custom; stopping the desktop app");
     {
         const unsigned seq = g_engine.now_playing_seq();
         if (seq != beat_seq) {

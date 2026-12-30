@@ -51,6 +51,26 @@ bool descendant(uint32_t child, uint32_t parent)
     return false;
 }
 
+std::string flatpak_scope(uint32_t pid)
+{
+    if (!pid || pid <= 1) return {};
+    std::ifstream cgroup("/proc/" + std::to_string(pid) + "/cgroup");
+    std::string line;
+    while (std::getline(cgroup, line)) {
+        const size_t at = line.find("app-flatpak-");
+        if (at == std::string::npos) continue;
+        const size_t slash = line.rfind('/', at);
+        return line.substr(slash == std::string::npos ? 0 : slash + 1);
+    }
+    return {};
+}
+
+bool same_flatpak_app(uint32_t child, uint32_t selected)
+{
+    const auto child_scope = flatpak_scope(child);
+    return !child_scope.empty() && child_scope == flatpak_scope(selected);
+}
+
 struct LoopLock {
     explicit LoopLock(pw_thread_loop* value) : loop(value) { pw_thread_loop_lock(loop); }
     ~LoopLock() { pw_thread_loop_unlock(loop); }
@@ -304,12 +324,21 @@ struct MediaPipeWire::Impl {
         const auto media_class = props.find("media.class");
         if (media_class == props.end() || media_class->second != "Stream/Output/Audio") return false;
         uint32_t process = 0;
-        if (const auto value = props.find("application.process.id"); value != props.end()) process = integer(value->second);
-        else if (const auto client_id = props.find("client.id"); client_id != props.end()) {
+        if (const auto client_id = props.find("client.id"); client_id != props.end()) {
             const auto client = clients.find(integer(client_id->second));
             if (client != clients.end()) process = client->second->pid;
         }
-        return descendant(process, wanted_pid);
+        auto matches = [&](uint32_t process) {
+            return process && (descendant(process, wanted_pid) || same_flatpak_app(process, wanted_pid));
+        };
+        if (matches(process)) return true;
+        // Flatpak app streams can expose a namespace-local application.process.id; prefer
+        // PipeWire's host sec.pid above, but try the node value too when present.
+        if (const auto value = props.find("application.process.id"); value != props.end()) {
+            const uint32_t node_pid = integer(value->second);
+            if (node_pid != process && matches(node_pid)) return true;
+        }
+        return false;
     }
 
     void start()

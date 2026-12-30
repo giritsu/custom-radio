@@ -1138,7 +1138,8 @@ void RadioEngine::worker()
         const bool requested = spot && media_requested(st);
         // One slow frame (the game loading a part of the map) is not the game stopping: switching the feed off and on
         // for it made every stream take its place again, heard as the song jumping back and forth.
-        const bool play = requested && playing_ && !ad_hold_.load(std::memory_order_relaxed) &&
+        const bool play = requested && media_active_.load(std::memory_order_relaxed) &&
+                          playing_ && !ad_hold_.load(std::memory_order_relaxed) &&
                           platform::ticks() - hb_ms_.load() <= kAppHitchMs;
         if (!play) spotify_set_playing(false);
         spotify_set_active(requested ? media : 0);

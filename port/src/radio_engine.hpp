@@ -68,6 +68,10 @@ public:
 
     // Commands (any thread).
     void set_playing(bool playing);   // false = paused (device paused, stream dropped after a while)
+    // Desktop media apps must stop as soon as the player tunes away. A distant car/world radio
+    // still actively reading Custom's stream keeps them going; a stale 'heard' holdover (up to
+    // 3.5 s after the last read) must not leave a desktop app playing on tune-away.
+    void set_media_active(bool on) { media_active_.store(on, std::memory_order_relaxed); }
     // Merely loading a saved source or hearing a distant car is not a player request.
     bool request_media() {
         const int i=station_.load();
@@ -214,6 +218,7 @@ private:
     std::atomic<bool> quit_{false};
     std::atomic<int> requested_media_{-1};
     std::atomic<bool> playing_{false};
+    std::atomic<bool> media_active_{true};
     std::atomic<int>  volume_{90};
     std::atomic<float> gain_{1.0f};
     std::atomic<bool> game_feed_{false};

@@ -428,15 +428,20 @@ bool media_app_installed(int target)
     // An installed web player is also a valid source when its MPRIS metadata identifies the site.
     for (const char* browser : {"firefox", "chromium", "google-chrome", "brave", "vivaldi", "opera"})
         if (!find_executable(browser).empty()) return true;
-    const std::string flatpak = find_executable("flatpak");
-    if (flatpak.empty()) return false;
     // Do not invoke a slow package manager on a UI thread. These are the standard per-user/export locations.
     const char* app = target == 1 ? "com.spotify.Client" : target == 2 ? "sh.cider.Cider" : target == 3 ? "com.mastermindzh.tidal-hifi" : "";
     if (!*app) return false;
     const std::string suffix = std::string("/exports/share/applications/") + app + ".desktop";
     if (const char* home = getenv("HOME")) {
-        if (access((std::string(home) + "/.local/share/flatpak" + suffix).c_str(), F_OK) == 0) return true;
+        const std::string base = home;
+        if (access((base + "/.local/share/flatpak" + suffix).c_str(), F_OK) == 0) return true;
+        // A Flatpak app's data directory exists on the host even when the title runs inside a
+        // Distrobox/container that does not mount /var/lib/flatpak or export Flatpak launchers.
+        if (access((base + "/.var/app/" + app).c_str(), F_OK) == 0) return true;
+        if (access((base + "/.local/share/flatpak/app/" + app).c_str(), F_OK) == 0) return true;
     }
+    const std::string flatpak = find_executable("flatpak");
+    if (flatpak.empty()) return false;
     return access(("/var/lib/flatpak" + suffix).c_str(), F_OK) == 0;
 }
 

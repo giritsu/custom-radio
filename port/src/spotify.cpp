@@ -246,6 +246,7 @@ void run()
         if (activation != current_activation) {
             if (!player.empty() && current_target) {
                 try { bus->command(player, "Pause"); } catch (...) {}
+                LOG_MEDIA("media: %s: pausing on source change", platform::media_target_name(current_target).c_str());
                 my_pause_at = now;
             }
             clear_player();
@@ -408,12 +409,14 @@ void run()
         if (want != last_want) {
             last_want = want ? 1 : 0;
             if (!want) {
-                if (playing) {
-                    try { bus->command(player, "Pause"); } catch (...) {}
-                    my_pause_at = now;
-                }
+                // Always send Pause, even when the last 500 ms metadata poll said Paused:
+                // a stale status must never leave the desktop app playing after tune-away.
+                try { bus->command(player, "Pause"); } catch (...) {}
+                LOG_MEDIA("media: %s: pausing", platform::media_target_name(target).c_str());
+                my_pause_at = now;
             } else if (!user_paused && (!playing || now - my_pause_at < 3000)) {
                 try { bus->command(player, "Play"); } catch (...) {}
+                LOG_MEDIA("media: %s: resuming", platform::media_target_name(target).c_str());
                 play_asked_at = now;
             }
         } else if (want && !user_paused && !playing && now - my_pause_at < 6000 &&

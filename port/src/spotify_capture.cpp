@@ -73,9 +73,14 @@ void run()
         pipe.reset();
     }
 
+    // Keep the private capture route briefly after capture stops so buffered samples from
+    // MPRIS Pause drain into the virtual sink (which we discard) instead of reaching the
+    // desktop speakers when the route is restored.
+    constexpr uint64_t kReleaseHoldMs = 600;
     int current_target = 0;
     bool announced = false;
-    uint64_t waiting_since = 0;
+    uint64_t waiting_since = 0, release_at = 0;
+    uint32_t held_pid = 0;
     AutoLevel level;
     std::vector<float> input(4800 * 2);
     std::vector<int16_t> pcm(4800 * 2);
@@ -90,15 +95,29 @@ void run()
             if (pipe) g_failed[target] = false;
             announced = false;
             waiting_since = 0;
+            release_at = 0;
+            held_pid = 0;
             level.reset();
         }
         if (!pipe) {
             platform::sleep_ms(50);
             continue;
         }
-        const uint32_t pid = on ? platform::media_selected_pid(target) : 0;
+        if (on) release_at = 0;   // capture resumed before the hold ended: keep the private route
+        else if (!release_at && held_pid) release_at = platform::ticks() + kReleaseHoldMs;
+        const bool releasing = !on && release_at != 0;
+        if (releasing && platform::ticks() >= release_at) {
+            release_at = 0;
+            held_pid = 0;
+            try { pipe->service(0, false); } catch (...) {}
+            pipe->discard();
+            platform::sleep_ms(10);
+            continue;
+        }
+        const uint32_t pid = on ? platform::media_selected_pid(target) : held_pid;
+        if (on && pid) held_pid = pid;
         platform::MediaCaptureStatus status;
-        try { status = pipe->service(pid, on && pid != 0); }
+        try { status = pipe->service(pid, (on || releasing) && pid != 0); }
         catch (const std::exception& error) {
             status.failed = true;
             status.message = error.what();
@@ -108,11 +127,17 @@ void run()
             if (!g_failed[target].exchange(true) && g_log) g_log("media: can't record %s: %s; it plays directly", target_name(target), status.message.c_str());
             try { pipe->service(0, false); } catch (...) {}
             pipe->discard();
+            release_at = 0;
+            held_pid = 0;
             platform::sleep_ms(50);
             continue;
         }
         if (!on || !status.ready) {
             pipe->discard();
+            if (releasing) {
+                platform::sleep_ms(10);
+                continue;
+            }
             waiting_since = status.routed && on ? (waiting_since ? waiting_since : platform::ticks()) : 0;
             // A stream that cannot be made private after eight seconds must not leave the user with silence.
             if (waiting_since && platform::ticks() - waiting_since > 8000) {
@@ -121,11 +146,19 @@ void run()
                 // Immediately release our private PipeWire route so desktop speakers resume.
                 try { pipe->service(0, false); } catch (...) {}
                 waiting_since = 0;
+                held_pid = 0;
             }
             platform::sleep_ms(10);
             continue;
         }
         waiting_since = 0;
+        if (releasing) {
+            // Drain any samples still arriving from the paused app into the private sink's
+            // discarded ring: never push them into the game feed or refresh the heard timestamp.
+            pipe->discard();
+            platform::sleep_ms(10);
+            continue;
+        }
         if (!announced && g_log) {
             announced = true;
             g_log("media: %s's sound goes through the game (private PipeWire capture)", target_name(target));
