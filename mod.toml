@@ -1,6 +1,6 @@
 name = "Custom Radio"
 author = "kunaiss (PengVIn native port by giritsu)"
-version = "2.1.0"
+version = "2.1.1"
 abi = "1.4"
 description = "Native PengVIn port of Custom Radio: local files, YouTube/YouTube Music/SoundCloud, Plex, Subsonic and streaming apps through the title's radio, with the full native settings menu (F2)."
 library = "libcustom_radio.so"

@@ -392,7 +392,7 @@ bool CoverArt::youtube_picture(const std::string& id, std::shared_ptr<const Cove
         if (platform::ticks() < offline_until.load()) return false;
         server::Get get;
         get.url = "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg";
-        get.agent = L"GTA6CustomRadio/2.1.0";
+        get.agent = L"GTA6CustomRadio/2.1.1";
         get.receive_ms = 8000;
         get.follow_redirects = true;
         get.quit = &quitting_;

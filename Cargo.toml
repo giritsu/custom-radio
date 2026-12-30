@@ -1,7 +1,7 @@
 [package]
 name = "custom-radio"
 description = "Custom Radio native Linux port for PengVIn"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
