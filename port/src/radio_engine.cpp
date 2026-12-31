@@ -174,8 +174,8 @@ struct OggFile : Source {
         if (!fp)
             return;
         int err = 0;
-        v = stb_vorbis_open_file(fp, 1, &err, nullptr);   // closes fp on stb_vorbis_close
-        if (!v) { fclose(fp); return; }
+        v = stb_vorbis_open_file(fp, 1, &err, nullptr);   // owns fp, including on failure
+        if (!v) return;
         const stb_vorbis_info info = stb_vorbis_get_info(v);
         channels = (unsigned)info.channels;
         rate = info.sample_rate;
