@@ -285,6 +285,10 @@ mod tests {
     use pengvin_mod::input::Pad;
     use std::mem::{offset_of, size_of};
 
+    // Both tests mutate the process-wide PENDING table; keep them from
+    // resetting each other's taps when cargo test runs in parallel.
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn controller_bits_preserve_full_xinput_chords() {
         let converted = map_buttons(0x0001 | 0x0002 | 0x0040 | 0x0200);
@@ -297,6 +301,7 @@ mod tests {
 
     #[test]
     fn key_event_filters_gamepad_vk_aliases_but_keeps_oem_keys() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Pending::default();
         // Gamepad alias range 0xC3..=0xDA must be dropped.
         key_event(0xc3, true, 0, 0);
@@ -316,6 +321,7 @@ mod tests {
 
     #[test]
     fn two_connected_controllers_do_not_clobber_each_other_taps() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Pending::default();
         let mut p0 = Pad::default();
         let mut p1 = Pad::default();
