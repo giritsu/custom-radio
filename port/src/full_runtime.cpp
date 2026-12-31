@@ -1163,7 +1163,7 @@ void Runtime::try_logo_from_youtube(const std::string& video_id)
         } busy{logo_busy};
         server::Get get;
         get.url = "https://i.ytimg.com/vi/" + video_id + "/hqdefault.jpg";
-        get.agent = L"GTA6CustomRadio/2.1.1";
+        get.agent = L"GTA6CustomRadio/2.1.2";
         get.receive_ms = 8000;
         get.follow_redirects = true;
         get.quit = &logo_quit;
