@@ -333,7 +333,7 @@ bool download(const std::wstring& url, const std::wstring& file)
     for (int pass = 0; pass < (proxy_set ? 2 : 1); ++pass) {
         server::Get get;
         get.url = platform::narrow(url);
-        get.agent = L"GTA6CustomRadio/2.1.2";
+        get.agent = L"GTA6CustomRadio/2.1.3";
         get.receive_ms = 60000;
         get.follow_redirects = true;
         get.quit = &g_quit;
