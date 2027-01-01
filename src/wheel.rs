@@ -479,10 +479,31 @@ pub fn fields(
         Some(fields)
     })
 }
+/// The carousel as its list widget describes it, whichever tiles are bound right now.
+#[derive(Clone, Copy)]
+struct Carousel {
+    /// Distance between two cells, slightly low: the gap after the last cell is not part of the width.
+    pitch: f32,
+    /// Cells in one turn, without the two wraparound twins.
+    turn: usize,
+}
+impl Carousel {
+    fn new(list_width: f32, cells: u32, tile_width: f32) -> Option<Self> {
+        let pitch = list_width / cells as f32;
+        // Anything else is not a row of cells this wide: infer the spacing from the tiles instead.
+        (wheel_cell_count_ok(cells) && pitch >= tile_width && pitch < tile_width * 2.).then_some(
+            Self {
+                pitch,
+                turn: cells as usize - 2,
+            },
+        )
+    }
+}
 #[derive(Clone, Copy, Default)]
 struct Tile {
     rect: Rect,
     layout_x: f32,
+    carousel: Option<Carousel>,
     clip: Rect,
     selected: bool,
     visible: bool,
@@ -533,6 +554,9 @@ fn measure_tile(
     Some(Tile {
         rect: rect.normalized(root)?,
         layout_x,
+        carousel: s
+            .u32(list + 0x1c4)
+            .and_then(|cells| Carousel::new(scroll.w, cells, raw.w)),
         clip: clip.normalized(root)?,
         selected,
         visible: visible(s, image, context + 0x18),
@@ -1058,32 +1082,36 @@ unsafe fn load_station_logo(o: &Overlay, art: &mut Art, slot: usize) {
     item.uploaded = if loaded { Some(item.rev) } else { None };
     item.texture_loaded = loaded;
 }
+/// Distance between neighbouring cells. The smallest gap between two tiles can span several cells once
+/// tiles are missing; the carousel says how many.
+fn tile_spacing(layouts: &[f32], carousel: Option<Carousel>) -> Option<f32> {
+    let mut xs: Vec<f32> = layouts.iter().copied().filter(|x| x.is_finite()).collect();
+    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let gap = xs
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .filter(|&d| d > 0.5)
+        .fold(f32::INFINITY, f32::min);
+    let cells = carousel.map_or(1., |c| (gap / c.pitch).round().max(1.));
+    let spacing = gap / cells;
+    (spacing.is_finite() && spacing >= 1.0).then_some(spacing)
+}
 /// Maps wheel tile layout positions to the visible custom stations (Custom when shown,
 /// then extra stations), using carousel geometry. Wraparound twins share the same slot.
-fn try_station_slots_for_layout(layouts: &[f32], count: usize) -> Option<Vec<usize>> {
+fn try_station_slots_for_layout(
+    layouts: &[f32],
+    count: usize,
+    carousel: Option<Carousel>,
+) -> Option<Vec<usize>> {
     if count <= 1 || layouts.is_empty() {
         return Some(vec![0usize; layouts.len()]);
     }
-    let mut xs: Vec<f32> = layouts.iter().copied().filter(|x| x.is_finite()).collect();
-    if xs.len() < 2 {
-        return None;
-    }
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    xs.dedup_by(|a, b| (*a - *b).abs() < 0.5);
-    if xs.len() < 2 {
-        return None;
-    }
-    let mut spacing = f32::INFINITY;
-    for pair in xs.windows(2) {
-        let d = pair[1] - pair[0];
-        if d > 0.5 && d < spacing {
-            spacing = d;
-        }
-    }
-    if !spacing.is_finite() || spacing < 1.0 {
-        return None;
-    }
-    let origin = xs[0];
+    let spacing = tile_spacing(layouts, carousel)?;
+    let origin = layouts
+        .iter()
+        .copied()
+        .filter(|x| x.is_finite())
+        .fold(f32::INFINITY, f32::min);
     let qs: Vec<i64> = layouts
         .iter()
         .map(|x| {
@@ -1139,7 +1167,9 @@ fn try_station_slots_for_layout(layouts: &[f32], count: usize) -> Option<Vec<usi
             }
         }
     }
-    let total = STOCK_WHEEL_STATIONS + count;
+    let turn = carousel.map(|c| c.turn).filter(|&turn| turn > count);
+    let total = turn.unwrap_or(STOCK_WHEEL_STATIONS + count);
+    let stock = total - count;
     let residues: Vec<usize> = qs
         .iter()
         .map(|&q| q.rem_euclid(total as i64) as usize)
@@ -1147,19 +1177,17 @@ fn try_station_slots_for_layout(layouts: &[f32], count: usize) -> Option<Vec<usi
     let mut unique_res = residues.clone();
     unique_res.sort_unstable();
     unique_res.dedup();
-    if unique_res.len() == count {
-        for shift in 0..total {
-            if residues
-                .iter()
-                .all(|r| (r + shift) % total >= STOCK_WHEEL_STATIONS)
-            {
-                return Some(
-                    residues
-                        .iter()
-                        .map(|r| (r + shift) % total - STOCK_WHEEL_STATIONS)
-                        .collect(),
-                );
-            }
+    // With the real length of a turn, missing tiles are fine as long as the rest fits in one place only.
+    if unique_res.len() == count || turn.is_some() {
+        let mut shifts =
+            (0..total).filter(|shift| residues.iter().all(|r| (r + shift) % total >= stock));
+        if let (Some(shift), None) = (shifts.next(), shifts.next()) {
+            return Some(
+                residues
+                    .iter()
+                    .map(|r| (r + shift) % total - stock)
+                    .collect(),
+            );
         }
     }
     None
@@ -1171,8 +1199,9 @@ fn assign_station_slots(
     selected_tile: Option<usize>,
     active_slot: usize,
     radio_on: bool,
+    carousel: Option<Carousel>,
 ) -> Vec<usize> {
-    if let Some(slots) = try_station_slots_for_layout(layouts, count) {
+    if let Some(slots) = try_station_slots_for_layout(layouts, count, carousel) {
         return slots;
     }
     if layouts.len() == 1 {
@@ -1190,26 +1219,32 @@ fn assign_station_slots(
         && let Some(&sel_x) = layouts.get(sel)
         && sel_x.is_finite()
     {
-        let mut xs: Vec<f32> = layouts.iter().copied().filter(|x| x.is_finite()).collect();
-        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        xs.dedup_by(|a, b| (*a - *b).abs() < 0.5);
-        let spacing = xs
-            .windows(2)
-            .map(|p| p[1] - p[0])
-            .filter(|&d| d > 0.5)
-            .fold(f32::INFINITY, f32::min);
-        if spacing.is_finite() && spacing >= 1.0 {
-            return layouts
-                .iter()
-                .map(|&x| {
-                    if !x.is_finite() {
-                        return active_slot;
-                    }
-                    let delta = ((x - sel_x) / spacing).round() as i64;
-                    (active_slot as i64 + delta).rem_euclid(count as i64) as usize
-                })
-                .collect();
-        }
+        let Some(spacing) = tile_spacing(layouts, carousel) else {
+            return vec![active_slot; layouts.len()];
+        };
+        let offset = |x: f32, turn: usize| {
+            let cells = ((x - sel_x) / spacing).round() as i64;
+            (active_slot as i64 + cells).rem_euclid(turn as i64) as usize
+        };
+        // Across the stock stations the offset only works out with the whole turn.
+        let turn = carousel
+            .map(|c| c.turn)
+            .filter(|&turn| {
+                layouts
+                    .iter()
+                    .all(|&x| !x.is_finite() || offset(x, turn) < count)
+            })
+            .unwrap_or(count);
+        return layouts
+            .iter()
+            .map(|&x| {
+                if x.is_finite() {
+                    offset(x, turn)
+                } else {
+                    active_slot
+                }
+            })
+            .collect();
     }
     (0..layouts.len())
         .map(|index| index.min(count.saturating_sub(1)))
@@ -1352,6 +1387,7 @@ pub extern "C" fn draw(o: &Overlay) {
             selected_tile,
             art.active_slot,
             radio_on(art.flags),
+            art.tiles.first().and_then(|tile| tile.carousel),
         );
         unsafe {
             sync_cover(o, &mut art);
@@ -1664,6 +1700,12 @@ mod tests {
             .unwrap();
         assert!(found.len() >= 2);
         assert_eq!(selected(&s, context), Some(true));
+        let carousel = found[0].carousel.unwrap();
+        assert_eq!(carousel.turn, 23);
+        assert_eq!(
+            tile_spacing(&[found[0].layout_x, found[1].layout_x], Some(carousel)),
+            Some(248.)
+        );
 
         // Live remeasure tracks smooth list scrolling without re-running layout().
         rect(list, 812., 64., 6184., 232.);
@@ -1709,7 +1751,7 @@ mod tests {
             .collect();
         layouts.push(offset - spacing);
         assert_eq!(
-            try_station_slots_for_layout(&layouts, 5).unwrap(),
+            try_station_slots_for_layout(&layouts, 5, None).unwrap(),
             vec![0, 1, 2, 3, 4, 4]
         );
         // Custom hidden: extras take slots 22..25 of a 26-entry wheel.
@@ -1718,12 +1760,12 @@ mod tests {
             .collect();
         hidden.push(offset - spacing);
         assert_eq!(
-            try_station_slots_for_layout(&hidden, 4).unwrap(),
+            try_station_slots_for_layout(&hidden, 4, None).unwrap(),
             vec![0, 1, 2, 3, 3]
         );
         // A single station (and its twin) always maps to Custom's slot.
         assert_eq!(
-            try_station_slots_for_layout(&[100.0, 100.0 - 23.0 * spacing], 1).unwrap(),
+            try_station_slots_for_layout(&[100.0, 100.0 - 23.0 * spacing], 1, None).unwrap(),
             vec![0, 0]
         );
         // 28 separate stations with 23 stock stations and unaligned origin still map
@@ -1731,7 +1773,7 @@ mod tests {
         let base = 1357.0f32;
         let mut many: Vec<f32> = (23..51).map(|slot| base + slot as f32 * spacing).collect();
         many.push(base - spacing);
-        let mapped = try_station_slots_for_layout(&many, 28).unwrap();
+        let mapped = try_station_slots_for_layout(&many, 28, None).unwrap();
         let mut expected: Vec<usize> = (0..28).collect();
         expected.push(27);
         assert_eq!(mapped, expected);
@@ -1742,13 +1784,65 @@ mod tests {
             base + 13.0 * spacing,
         ];
         assert_eq!(
-            assign_station_slots(&subset, 28, Some(1), 12, true),
+            assign_station_slots(&subset, 28, Some(1), 12, true, None),
             vec![11, 12, 13]
         );
         assert_eq!(
-            assign_station_slots(&[base + 7.0 * spacing], 28, Some(0), 7, true),
+            assign_station_slots(&[base + 7.0 * spacing], 28, Some(0), 7, true, None),
             vec![7]
         );
+    }
+
+    #[test]
+    fn missing_tiles_keep_the_other_logos_in_place() {
+        let (spacing, base) = (248.0f32, 1357.0f32);
+        // As read from the list widget: 232 wide cells with a 16 wide gap between them.
+        let wheel = |cells: u32| Carousel::new(cells as f32 * spacing - 16., cells, 216.);
+        assert!(wheel(25).is_some());
+        assert!(Carousel::new(100., 25, 216.).is_none());
+
+        // Two stations, the second one's own tile gone: its twin is left, 23 cells before the first.
+        let twin = [2060., 2060. - 23. * spacing];
+        for selected in [None, Some(0), Some(1)] {
+            for active in [0, 1] {
+                assert_eq!(
+                    assign_station_slots(&twin, 2, selected, active, true, wheel(26)),
+                    vec![0, 1]
+                );
+            }
+        }
+
+        // 28 stations after 23 stock cells. The middle one of three is gone.
+        let wheel = wheel(53);
+        assert_eq!(
+            assign_station_slots(&[2060., 2556.], 28, Some(0), 11, true, wheel),
+            vec![11, 13]
+        );
+        // Only the selected tile is left.
+        assert_eq!(
+            assign_station_slots(&[2060.], 28, Some(0), 11, true, wheel),
+            vec![11]
+        );
+        // The last station's twin sits on the far side of the stock stations.
+        let across: Vec<f32> = [-1., 23., 24., 25.]
+            .iter()
+            .map(|cell| base + cell * spacing)
+            .collect();
+        assert_eq!(
+            assign_station_slots(&across, 28, Some(1), 0, true, wheel),
+            vec![27, 0, 1, 2]
+        );
+        // Any single tile may go missing in the middle, with no help from the selection.
+        let all: Vec<f32> = (23..51).map(|cell| base + cell as f32 * spacing).collect();
+        for gone in 1..27 {
+            let mut tiles = all.clone();
+            tiles.remove(gone);
+            let expected: Vec<usize> = (0..28).filter(|&slot| slot != gone).collect();
+            assert_eq!(
+                assign_station_slots(&tiles, 28, None, usize::MAX, false, wheel),
+                expected
+            );
+        }
     }
 
     #[test]
