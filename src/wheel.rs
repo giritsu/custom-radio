@@ -740,6 +740,10 @@ pub fn tile_visible(s: &Services) -> bool {
         })
         .unwrap_or(false)
 }
+struct SlotMemory {
+    count: usize,
+    cells: Vec<(f32, usize)>,
+}
 struct Art {
     revision: u64,
     bytes: Vec<u8>,
@@ -764,6 +768,7 @@ struct Art {
     source_media: u32,
     flags: u32,
     tiles: Vec<Tile>,
+    slot_memory: Option<SlotMemory>,
 }
 struct StationLogo {
     bytes: Option<Vec<u8>>,
@@ -822,6 +827,7 @@ static ART: Mutex<Art> = Mutex::new(Art {
     source_media: 0,
     flags: 0,
     tiles: Vec::new(),
+    slot_memory: None,
 });
 pub fn set_active_station(index: u32, show_custom: bool) {
     let slot = if show_custom {
@@ -1193,6 +1199,30 @@ fn try_station_slots_for_layout(
     None
 }
 
+fn remembered_station_slots(
+    layouts: &[f32],
+    count: usize,
+    memory: Option<&SlotMemory>,
+) -> Option<Vec<usize>> {
+    let memory = memory.filter(|memory| memory.count == count)?;
+    let mut slots = Vec::with_capacity(layouts.len());
+    for &x in layouts {
+        if !x.is_finite() {
+            return None;
+        }
+        let slot = memory
+            .cells
+            .iter()
+            .find(|(known_x, _)| (*known_x - x).abs() <= 0.5)
+            .map(|&(_, slot)| slot)?;
+        if slot >= count {
+            return None;
+        }
+        slots.push(slot);
+    }
+    Some(slots)
+}
+
 fn assign_station_slots(
     layouts: &[f32],
     count: usize,
@@ -1200,17 +1230,19 @@ fn assign_station_slots(
     active_slot: usize,
     radio_on: bool,
     carousel: Option<Carousel>,
-) -> Vec<usize> {
+    memory: Option<&SlotMemory>,
+) -> (Vec<usize>, bool) {
     if let Some(slots) = try_station_slots_for_layout(layouts, count, carousel) {
-        return slots;
+        return (slots, true);
     }
     if layouts.len() == 1 {
-        let slot = if radio_on && count > 1 && active_slot < count {
-            active_slot
-        } else {
-            0
-        };
-        return vec![slot];
+        if radio_on && count > 1 && active_slot < count {
+            return (vec![active_slot], true);
+        }
+        if let Some(slots) = remembered_station_slots(layouts, count, memory) {
+            return (slots, false);
+        }
+        return (vec![0], false);
     }
     if radio_on
         && count > 1
@@ -1220,7 +1252,7 @@ fn assign_station_slots(
         && sel_x.is_finite()
     {
         let Some(spacing) = tile_spacing(layouts, carousel) else {
-            return vec![active_slot; layouts.len()];
+            return (vec![active_slot; layouts.len()], true);
         };
         let offset = |x: f32, turn: usize| {
             let cells = ((x - sel_x) / spacing).round() as i64;
@@ -1235,7 +1267,7 @@ fn assign_station_slots(
                     .all(|&x| !x.is_finite() || offset(x, turn) < count)
             })
             .unwrap_or(count);
-        return layouts
+        let slots = layouts
             .iter()
             .map(|&x| {
                 if x.is_finite() {
@@ -1245,10 +1277,15 @@ fn assign_station_slots(
                 }
             })
             .collect();
+        return (slots, true);
     }
-    (0..layouts.len())
+    if let Some(slots) = remembered_station_slots(layouts, count, memory) {
+        return (slots, false);
+    }
+    let slots = (0..layouts.len())
         .map(|index| index.min(count.saturating_sub(1)))
-        .collect()
+        .collect();
+    (slots, false)
 }
 unsafe fn load_logo(o: &Overlay, art: &mut Art, kind: usize) {
     if kind >= LOGOS.len() {
@@ -1381,14 +1418,27 @@ pub extern "C" fn draw(o: &Overlay) {
         // slot indices for every station and wraparound twin.
         let all_layouts: Vec<f32> = art.tiles.iter().map(|tile| tile.layout_x).collect();
         let selected_tile = art.tiles.iter().position(|t| t.selected);
-        let all_slots = assign_station_slots(
+        let count = art.station_logos.len();
+        let (all_slots, remember) = assign_station_slots(
             &all_layouts,
-            art.station_logos.len(),
+            count,
             selected_tile,
             art.active_slot,
             radio_on(art.flags),
             art.tiles.first().and_then(|tile| tile.carousel),
+            art.slot_memory.as_ref(),
         );
+        if remember {
+            let cells: Vec<(f32, usize)> = all_layouts
+                .iter()
+                .copied()
+                .zip(all_slots.iter().copied())
+                .filter(|(x, _)| x.is_finite())
+                .collect();
+            if !cells.is_empty() {
+                art.slot_memory = Some(SlotMemory { count, cells });
+            }
+        }
         unsafe {
             sync_cover(o, &mut art);
             for tile_index in live_indices {
@@ -1516,6 +1566,7 @@ mod tests {
             source_media: 0,
             flags: on,
             tiles: Vec::new(),
+            slot_memory: None,
         };
         assert_eq!(art.image_key(true), COVER_KEY);
         assert!(art.uses_canvas(true));
@@ -1784,11 +1835,11 @@ mod tests {
             base + 13.0 * spacing,
         ];
         assert_eq!(
-            assign_station_slots(&subset, 28, Some(1), 12, true, None),
+            assign_station_slots(&subset, 28, Some(1), 12, true, None, None).0,
             vec![11, 12, 13]
         );
         assert_eq!(
-            assign_station_slots(&[base + 7.0 * spacing], 28, Some(0), 7, true, None),
+            assign_station_slots(&[base + 7.0 * spacing], 28, Some(0), 7, true, None, None).0,
             vec![7]
         );
     }
@@ -1806,7 +1857,7 @@ mod tests {
         for selected in [None, Some(0), Some(1)] {
             for active in [0, 1] {
                 assert_eq!(
-                    assign_station_slots(&twin, 2, selected, active, true, wheel(26)),
+                    assign_station_slots(&twin, 2, selected, active, true, wheel(26), None).0,
                     vec![0, 1]
                 );
             }
@@ -1815,12 +1866,12 @@ mod tests {
         // 28 stations after 23 stock cells. The middle one of three is gone.
         let wheel = wheel(53);
         assert_eq!(
-            assign_station_slots(&[2060., 2556.], 28, Some(0), 11, true, wheel),
+            assign_station_slots(&[2060., 2556.], 28, Some(0), 11, true, wheel, None).0,
             vec![11, 13]
         );
         // Only the selected tile is left.
         assert_eq!(
-            assign_station_slots(&[2060.], 28, Some(0), 11, true, wheel),
+            assign_station_slots(&[2060.], 28, Some(0), 11, true, wheel, None).0,
             vec![11]
         );
         // The last station's twin sits on the far side of the stock stations.
@@ -1829,7 +1880,7 @@ mod tests {
             .map(|cell| base + cell * spacing)
             .collect();
         assert_eq!(
-            assign_station_slots(&across, 28, Some(1), 0, true, wheel),
+            assign_station_slots(&across, 28, Some(1), 0, true, wheel, None).0,
             vec![27, 0, 1, 2]
         );
         // Any single tile may go missing in the middle, with no help from the selection.
@@ -1839,10 +1890,35 @@ mod tests {
             tiles.remove(gone);
             let expected: Vec<usize> = (0..28).filter(|&slot| slot != gone).collect();
             assert_eq!(
-                assign_station_slots(&tiles, 28, None, usize::MAX, false, wheel),
+                assign_station_slots(&tiles, 28, None, usize::MAX, false, wheel, None).0,
                 expected
             );
         }
+    }
+
+    #[test]
+    fn missing_unanchored_tile_keeps_last_known_slot_map() {
+        let (spacing, base) = (248.0f32, 1357.0f32);
+        let wheel = |cells: u32| Carousel::new(cells as f32 * spacing - 16., cells, 216.);
+        let wheel = wheel(28);
+        let full: Vec<f32> = (23..26).map(|cell| base + cell as f32 * spacing).collect();
+        let (full_slots, remember) =
+            assign_station_slots(&full, 3, None, usize::MAX, false, wheel, None);
+        assert!(remember);
+        assert_eq!(full_slots, vec![0, 1, 2]);
+        let memory = SlotMemory {
+            count: 3,
+            cells: full.into_iter().zip(full_slots).collect(),
+        };
+        let missing = vec![base + 24.0 * spacing, base + 25.0 * spacing];
+        assert_eq!(
+            assign_station_slots(&missing, 3, None, usize::MAX, false, wheel, None).0,
+            vec![0, 1]
+        );
+        let (slots, remember) =
+            assign_station_slots(&missing, 3, None, usize::MAX, false, wheel, Some(&memory));
+        assert!(!remember);
+        assert_eq!(slots, vec![1, 2]);
     }
 
     #[test]

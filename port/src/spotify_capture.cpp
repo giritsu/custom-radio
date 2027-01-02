@@ -152,13 +152,6 @@ void run()
             continue;
         }
         waiting_since = 0;
-        if (releasing) {
-            // Drain any samples still arriving from the paused app into the private sink's
-            // discarded ring: never push them into the game feed or refresh the heard timestamp.
-            pipe->discard();
-            platform::sleep_ms(10);
-            continue;
-        }
         if (!announced && g_log) {
             announced = true;
             g_log("media: %s's sound goes through the game (private PipeWire capture)", target_name(target));
